@@ -1,6 +1,6 @@
 # ADR 0001: Temporary WebGL2 box renderer
 
-Status: accepted for the Phase 0 prototype. Date: 2026-11-27.
+Status: accepted for the Phase 0 prototype; to be superseded by ADR 0004. Date: 2026-11-27.
 
 **Context.** The brief suggests Three.js, Vite and Rapier. Package installs were unavailable in the build environment.
 

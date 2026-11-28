@@ -1,0 +1,6 @@
+{
+  "//": "Shared packages must compile without browser or Node globals so a server can reuse them.",
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "lib": ["ES2022"], "types": [] },
+  "include": ["packages/*/src"]
+}
