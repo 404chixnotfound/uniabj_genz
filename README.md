@@ -5,11 +5,17 @@ Single-player, third-person browser greybox. **The map is a fictional developmen
 ## Run
 Quickest: open `dist/index.html` in a browser (after a build; a built copy is shipped alongside).
 
-Development (Node 22+):
+Development (Node 22.13+):
 
-    npm install
+    npm install        # first time: creates package-lock.json, commit it
     npm run dev        # http://localhost:5173, rebuilds on reload
-    npm run check      # typecheck, tests, build
+    npm run check      # lint, typecheck, boundaries, tests, build
+
+After the lockfile is committed, use `npm ci` for clean installs.
+
+## Git and CI
+Work on a branch and open a pull request into `main`. CI (`.github/workflows/ci.yml`) runs on pull
+requests and on pushes to `main`. It fails until `package-lock.json` is committed.
 
 `PORT` optionally overrides the dev server port. No other environment variables or secrets.
 The server listens on localhost only.
@@ -32,4 +38,4 @@ Touch devices get a movement stick and Run/Use/Jump buttons.
 - Collision uses axis-aligned boxes only.
 - Not tested on real phones, Safari or Firefox. No performance targets set.
 - FPS readout is local only; nothing is sent anywhere.
-- No lockfile and no lint step yet.
+- No lockfile yet. Lint and CI are configured but have never run.
