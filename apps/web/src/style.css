@@ -10,6 +10,12 @@ button, select { font: inherit; color: var(--text); background: var(--panel); bo
 #prompt, #message, #error { position: fixed; left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100% - 32px); background: var(--panel); padding: 10px 14px; border-radius: 8px; }
 #prompt { top: 96px; border: 1px solid var(--accent); }
 #message, #error { top: 150px; }
+#net, #players { position: fixed; left: 16px; background: var(--panel); border-radius: 8px; pointer-events: none; }
+#net { top: 84px; padding: 4px 10px; }
+#net:empty { display: none; }
+#players { top: 118px; margin: 0; padding: 6px 10px 6px 26px; max-width: 40vw; }
+#players:empty { display: none; }
+#players li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #touch { display: none; }
 #stick { position: fixed; left: 20px; bottom: 24px; width: 120px; height: 120px; border-radius: 50%; background: var(--panel); touch-action: none; }
 #knob { position: absolute; inset: 35px; border-radius: 50%; background: var(--accent); pointer-events: none; }

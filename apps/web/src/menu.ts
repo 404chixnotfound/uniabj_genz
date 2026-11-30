@@ -9,6 +9,7 @@ export function createMenu(settings: Settings, onOpen: () => void) {
   const sensitivity = el<HTMLInputElement>('sensitivity');
   const quality = el<HTMLSelectElement>('quality');
   const reduced = el<HTMLInputElement>('reduced');
+  const name = el<HTMLInputElement>('name');
   const list = el('bindings');
   let waiting: Action | null = null;
 
@@ -16,6 +17,7 @@ export function createMenu(settings: Settings, onOpen: () => void) {
     sensitivity.value = String(settings.sensitivity);
     quality.value = String(settings.renderScale);
     reduced.checked = settings.reducedEffects;
+    name.value = settings.name;
     list.replaceChildren(
       ...ACTIONS.map((action) => {
         const button = document.createElement('button');
@@ -55,6 +57,10 @@ export function createMenu(settings: Settings, onOpen: () => void) {
   };
   reduced.onchange = () => {
     settings.reducedEffects = reduced.checked;
+    saveSettings(settings);
+  };
+  name.oninput = () => {
+    settings.name = name.value.slice(0, 16);
     saveSettings(settings);
   };
   el('reset').onclick = () => {
