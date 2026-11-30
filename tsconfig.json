@@ -13,5 +13,5 @@
     "resolveJsonModule": true,
     "allowImportingTsExtensions": true
   },
-  "include": ["apps/*/src", "packages/*/src", "packages/*/test"]
+  "include": ["apps/*/src", "apps/*/test", "packages/*/src", "packages/*/test"]
 }

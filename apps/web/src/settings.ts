@@ -6,6 +6,8 @@ export interface Settings {
   sensitivity: number;
   renderScale: number;
   reducedEffects: boolean;
+  /** Shown to other players. The server sanitises it again. */
+  name: string;
   bindings: Record<Action, string>;
 }
 
@@ -15,6 +17,7 @@ export const defaults = (): Settings => ({
   sensitivity: 1,
   renderScale: 1,
   reducedEffects: false,
+  name: '',
   bindings: {
     forward: 'KeyW', back: 'KeyS', left: 'KeyA', right: 'KeyD',
     run: 'ShiftLeft', jump: 'Space', interact: 'KeyE',
@@ -35,6 +38,7 @@ export function loadSettings(): Settings {
     base.sensitivity = within(saved.sensitivity, 0.3, 2.5, base.sensitivity);
     base.renderScale = within(saved.renderScale, 0.5, 1, base.renderScale);
     base.reducedEffects = saved.reducedEffects === true;
+    if (typeof saved.name === 'string') base.name = saved.name.slice(0, 16);
   } catch {
     // Storage unavailable or corrupt: use defaults.
   }

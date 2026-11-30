@@ -7,12 +7,17 @@
   },
   "scripts": {
     "lint": "eslint . --max-warnings=0",
-    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.core.json",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.core.json && tsc -p tsconfig.server.json",
     "boundaries": "node scripts/check-boundaries.mjs",
-    "test": "tsx --test packages/*/test/*.test.ts",
+    "test": "tsx --test packages/*/test/*.test.ts apps/*/test/*.test.ts",
     "build": "node scripts/build.mjs",
     "dev": "node scripts/build.mjs --serve",
-    "check": "npm run lint && npm run typecheck && npm run boundaries && npm test && npm run build"
+    "check": "npm run lint && npm run typecheck && npm run boundaries && npm test && npm run build",
+    "server": "tsx apps/game-server/src/main.ts",
+    "play": "npm run build && npm run server"
+  },
+  "dependencies": {
+    "ws": "8.21.3"
   },
   "devDependencies": {
     "@types/node": "26.6.3",

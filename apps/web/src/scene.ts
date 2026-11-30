@@ -19,7 +19,12 @@ export function worldBoxes(world: World): DrawBox[] {
 }
 
 /** Placeholder avatar made of boxes. Its front is -Z. */
-export function avatarBoxes(p: PlayerState, stride: number): DrawBox[] {
+const REMOTE_SHIRTS: Vec3[] = [
+  [0.15, 0.45, 0.85], [0.2, 0.65, 0.35], [0.7, 0.2, 0.6], [0.85, 0.75, 0.15], [0.35, 0.8, 0.85], [0.6, 0.6, 0.65],
+];
+export const remoteShirt = (id: number): Vec3 => REMOTE_SHIRTS[id % REMOTE_SHIRTS.length]!;
+
+export function avatarBoxes(p: PlayerState, stride: number, shirt: Vec3 = [0.9, 0.35, 0.12]): DrawBox[] {
   const sin = Math.sin(p.facing);
   const cos = Math.cos(p.facing);
   const part = (x: number, y: number, z: number, size: Vec3, color: Vec3): DrawBox => ({
@@ -27,7 +32,6 @@ export function avatarBoxes(p: PlayerState, stride: number): DrawBox[] {
   });
   const swing = Math.sin(stride) * 0.18;
   const skin: Vec3 = [0.42, 0.27, 0.18];
-  const shirt: Vec3 = [0.9, 0.35, 0.12];
   const trousers: Vec3 = [0.12, 0.16, 0.3];
   return [
     part(-0.16, 0, swing, [0.24, 0.8, 0.26], trousers),

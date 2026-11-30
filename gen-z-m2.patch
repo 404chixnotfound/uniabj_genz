@@ -1,0 +1,2286 @@
+diff --git a/.env.example b/.env.example
+index c46019f..14abd62 100644
+--- a/.env.example
++++ b/.env.example
+@@ -1 +1,8 @@
+-# No environment variables needed yet. Placeholder names only; never commit secrets.
++# Placeholder names only. Never commit real values or secrets.
++# Game server (npm run server). All optional.
++PORT=8080
++# Default 127.0.0.1 (this computer only). 0.0.0.0 exposes it to your network: there is no login or TLS yet.
++HOST=127.0.0.1
++MAX_PLAYERS_PER_ROOM=16
++# Comma-separated extra browser origins allowed to open a WebSocket, e.g. https://play.example.com
++ALLOWED_ORIGINS=
+diff --git a/.gitignore b/.gitignore
+index 3690233..11ff3c5 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,4 +1,4 @@
+-node_modules/
++node_modules
+ dist/
+ .env
+ .env.*
+diff --git a/README.md b/README.md
+index 66e7677..8fc71e9 100644
+--- a/README.md
++++ b/README.md
+@@ -1,13 +1,22 @@
+ # GEN Z (Phase 0 prototype)
+ 
+-Single-player, third-person browser greybox. **The map is a fictional development fixture, not a campus map.**
++Third-person browser greybox with a small authoritative multiplayer room. **The map is a fictional development fixture, not a campus map.**
+ 
+ ## Run
+-Quickest: open `dist/index.html` in a browser (after a build; a built copy is shipped alongside).
++Single-player: open `dist/index.html` in a browser (after a build). No server needed.
++
++Multiplayer (Node 22.13+):
++
++    npm install
++    npm run play       # builds, then serves the game and WebSocket at http://localhost:8080
++
++Open that address in two browser windows. Use `PORT`, `HOST`, `MAX_PLAYERS_PER_ROOM`, `ALLOWED_ORIGINS`
++(see `.env.example`). `HOST` defaults to this computer only. The server has no login or TLS: do not expose it publicly.
++If a page is served without a game server behind it, it falls back to single-player after a few seconds.
+ 
+ Development (Node 22.13+):
+ 
+-    npm install        # first time: creates package-lock.json, commit it
++    npm install        # first time, or after dependencies change: updates package-lock.json, commit it
+     npm run dev        # http://localhost:5173, rebuilds on reload
+     npm run check      # lint, typecheck, boundaries, tests, build
+ 
+@@ -26,16 +35,19 @@ Touch devices get a movement stick and Run/Use/Jump buttons.
+ 
+ ## Layout
+     apps/web              browser client; content/world.dev.json holds the map
+-    packages/shared       world schema and validation
+-    packages/game-core    movement, camera, interaction (no DOM)
++    apps/game-server      authoritative room server (HTTP + WebSocket)
++    packages/shared       world schema, network protocol and validation
++    packages/game-core    movement, camera, interaction, prediction, interpolation (no DOM)
+     docs/                 architecture decisions and roadmap
+ 
+-`apps/game-server` and `apps/api` are added when their milestones start.
++`apps/api` is added when its milestone starts.
+ 
+ ## Known limitations
+-- No multiplayer, accounts, persistence of game state, economy, audio, vehicles or payments.
++- Multiplayer is a spike: guest sessions only, no accounts, no persistence across server restarts, no player collision,
++  everyone in a room sees everyone. See ADR 0005. No economy, audio, vehicles or payments.
+ - Temporary box renderer (ADR 0001). No physics engine, art assets, LOD, culling or instancing.
+ - Collision uses axis-aligned boxes only.
+-- Not tested on real phones, Safari or Firefox. No performance targets set.
++- Multiplayer verified with two headless Chromium pages on one machine only. Not tested over real networks, on
++  real phones, Safari or Firefox. No latency, packet-loss or load testing. No performance targets set.
+ - FPS readout is local only; nothing is sent anywhere.
+ - No lockfile yet. Lint and CI are configured but have never run.
+diff --git a/apps/game-server/src/main.ts b/apps/game-server/src/main.ts
+new file mode 100644
+index 0000000..7142d8f
+--- /dev/null
++++ b/apps/game-server/src/main.ts
+@@ -0,0 +1,29 @@
++import { fileURLToPath } from 'node:url';
++import { parseWorld } from '../../../packages/shared/src/world.ts';
++import content from '../../web/content/world.dev.json' with { type: 'json' };
++import { startGameServer } from './server.ts';
++
++const envNumber = (name: string, fallback: number): number => {
++  const raw = process.env[name];
++  if (raw === undefined || raw === '') return fallback;
++  const n = Number(raw);
++  if (!Number.isInteger(n) || n <= 0) throw new Error(`${name} must be a positive integer`);
++  return n;
++};
++
++const host = process.env.HOST || '127.0.0.1';
++const server = await startGameServer({
++  world: parseWorld(content),
++  host,
++  port: envNumber('PORT', 8080),
++  maxPlayersPerRoom: envNumber('MAX_PLAYERS_PER_ROOM', 16),
++  htmlPath: fileURLToPath(new URL('../../../dist/index.html', import.meta.url)),
++  allowedOrigins: (process.env.ALLOWED_ORIGINS ?? '').split(',').map((s) => s.trim()).filter(Boolean),
++  // Structured, secret-free logs. Session tokens are never logged.
++  log: (event, data) => console.log(JSON.stringify({ time: new Date().toISOString(), event, ...data })),
++});
++console.log(`GEN Z server: http://${host}:${server.port}  (no accounts or TLS yet: do not expose publicly)`);
++
++const stop = () => void server.close().then(() => process.exit(0));
++process.on('SIGINT', stop);
++process.on('SIGTERM', stop);
+diff --git a/apps/game-server/src/rate-limit.ts b/apps/game-server/src/rate-limit.ts
+new file mode 100644
+index 0000000..cc356ea
+--- /dev/null
++++ b/apps/game-server/src/rate-limit.ts
+@@ -0,0 +1,22 @@
++/** Token bucket. Time is passed in so behaviour is deterministic under test. */
++export class TokenBucket {
++  private tokens: number;
++  private last: number | null = null;
++
++  constructor(
++    private readonly capacity: number,
++    private readonly refillPerSecond: number,
++  ) {
++    this.tokens = capacity;
++  }
++
++  take(nowMs: number): boolean {
++    if (this.last !== null) {
++      this.tokens = Math.min(this.capacity, this.tokens + ((nowMs - this.last) / 1000) * this.refillPerSecond);
++    }
++    this.last = nowMs;
++    if (this.tokens < 1) return false;
++    this.tokens -= 1;
++    return true;
++  }
++}
+diff --git a/apps/game-server/src/room.ts b/apps/game-server/src/room.ts
+new file mode 100644
+index 0000000..9e39885
+--- /dev/null
++++ b/apps/game-server/src/room.ts
+@@ -0,0 +1,253 @@
++/** Authoritative room logic. No sockets or timers in here: time is passed in, so it is fully testable. */
++import { randomBytes } from 'node:crypto';
++import type { World } from '../../../packages/shared/src/world.ts';
++import { LIMITS, type InputCmd, type SnapPlayer } from '../../../packages/shared/src/protocol.ts';
++import { FIXED_DT, spawnPlayer, stepPlayer, type PlayerState } from '../../../packages/game-core/src/movement.ts';
++
++/** Inputs waiting to be simulated per player. Extra inputs are dropped. */
++export const MAX_QUEUE = 30;
++/**
++ * Simulation time a player may bank. Players are simulated at real time: a client that sends inputs
++ * faster than 60 per second cannot move faster, and cannot save up more than this to burst later.
++ */
++export const BUDGET_CAP = 0.1;
++const MAX_ADVANCE = 0.1;
++export const SPAWN_SPACING = 1.2;
++
++export function sanitizeName(raw: string | null): string | null {
++  if (raw === null) return null;
++  const cleaned = raw
++    .replace(/[^A-Za-z0-9 _-]/g, '')
++    .replace(/\s+/g, ' ')
++    .trim()
++    .slice(0, LIMITS.maxNameLength)
++    .trim();
++  return cleaned.length > 0 ? cleaned : null;
++}
++
++export function spawnState(world: World, slot: number): PlayerState {
++  const base = spawnPlayer(world);
++  return {
++    ...base,
++    x: base.x + ((slot % 5) - 2) * SPAWN_SPACING,
++    z: base.z + Math.floor(slot / 5) * SPAWN_SPACING,
++  };
++}
++
++const round = (v: number) => Math.round(v * 1000) / 1000;
++
++interface PlayerRecord {
++  id: number;
++  token: string;
++  name: string;
++  slot: number;
++  state: PlayerState;
++  queue: InputCmd[];
++  budget: number;
++  lastSeq: number;
++  ackSeq: number;
++  connected: boolean;
++  detachedAt: number | null;
++}
++
++export type JoinOutcome =
++  | { ok: true; id: number; token: string; resumed: boolean }
++  | { ok: false; code: 'room_full' };
++
++export type InputOutcome = { ok: true; dropped: number } | { ok: false; reason: string };
++
++export class Room {
++  tick = 0;
++  private nextId = 1;
++  private readonly players = new Map<number, PlayerRecord>();
++  private readonly byToken = new Map<string, PlayerRecord>();
++
++  constructor(
++    readonly id: string,
++    private readonly world: World,
++    private readonly maxPlayers: number,
++    private readonly graceMs: number,
++  ) {}
++
++  get size(): number {
++    return this.players.size;
++  }
++
++  join(rawName: string | null, token: string | null): JoinOutcome {
++    const existing = token === null ? undefined : this.byToken.get(token);
++    if (existing) {
++      // Resume: keep position and identity, restart input numbering.
++      existing.connected = true;
++      existing.detachedAt = null;
++      existing.queue = [];
++      existing.budget = 0;
++      existing.lastSeq = 0;
++      existing.ackSeq = 0;
++      const name = sanitizeName(rawName);
++      if (name) existing.name = name;
++      return { ok: true, id: existing.id, token: existing.token, resumed: true };
++    }
++    if (this.players.size >= this.maxPlayers) return { ok: false, code: 'room_full' };
++    const used = new Set([...this.players.values()].map((p) => p.slot));
++    let slot = 0;
++    while (used.has(slot)) slot++;
++    const id = this.nextId++;
++    const record: PlayerRecord = {
++      id,
++      token: randomBytes(16).toString('hex'),
++      name: sanitizeName(rawName) ?? `Guest-${id}`,
++      slot,
++      state: spawnState(this.world, slot),
++      queue: [],
++      budget: 0,
++      lastSeq: 0,
++      ackSeq: 0,
++      connected: true,
++      detachedAt: null,
++    };
++    this.players.set(id, record);
++    this.byToken.set(record.token, record);
++    return { ok: true, id, token: record.token, resumed: false };
++  }
++
++  /** The connection dropped. The player stays in place, invisible and idle, until the grace period ends. */
++  detach(id: number, nowMs: number): void {
++    const p = this.players.get(id);
++    if (!p) return;
++    p.connected = false;
++    p.detachedAt = nowMs;
++    p.queue = [];
++  }
++
++  /** Remove players whose grace period has ended. */
++  sweep(nowMs: number): number[] {
++    const removed: number[] = [];
++    for (const p of this.players.values()) {
++      if (!p.connected && p.detachedAt !== null && nowMs - p.detachedAt >= this.graceMs) {
++        this.players.delete(p.id);
++        this.byToken.delete(p.token);
++        removed.push(p.id);
++      }
++    }
++    return removed;
++  }
++
++  /** Validates a whole batch before queueing any of it. */
++  handleInputs(id: number, inputs: readonly InputCmd[]): InputOutcome {
++    const p = this.players.get(id);
++    if (!p || !p.connected) return { ok: false, reason: 'not connected' };
++    let previous = p.lastSeq;
++    for (const cmd of inputs) {
++      if (cmd.seq <= previous) return { ok: false, reason: 'input sequence must increase' };
++      previous = cmd.seq;
++    }
++    let dropped = 0;
++    for (const cmd of inputs) {
++      if (p.queue.length < MAX_QUEUE) p.queue.push(cmd);
++      else dropped++;
++    }
++    p.lastSeq = previous;
++    return { ok: true, dropped };
++  }
++
++  /** Advance by real elapsed seconds. */
++  advance(dt: number): void {
++    const step = Math.min(Math.max(dt, 0), MAX_ADVANCE);
++    for (const p of this.players.values()) {
++      if (!p.connected) continue;
++      p.budget = Math.min(p.budget + step, BUDGET_CAP);
++      while (p.budget + 1e-9 >= FIXED_DT && p.queue.length > 0) {
++        const cmd = p.queue.shift()!;
++        p.state = stepPlayer(
++          p.state,
++          { strafe: cmd.strafe, forward: cmd.forward, run: cmd.run, jump: cmd.jump, cameraYaw: cmd.yaw },
++          this.world,
++        );
++        p.ackSeq = cmd.seq;
++        p.budget -= FIXED_DT;
++      }
++    }
++    this.tick++;
++  }
++
++  ack(id: number): number {
++    return this.players.get(id)?.ackSeq ?? 0;
++  }
++
++  snapshotPlayer(id: number): SnapPlayer | null {
++    const p = this.players.get(id);
++    if (!p) return null;
++    const s = p.state;
++    return { id: p.id, name: p.name, x: round(s.x), y: round(s.y), z: round(s.z), vy: round(s.vy), facing: round(s.facing), grounded: s.grounded };
++  }
++
++  /** Everyone currently connected. Interest management (nearby only) comes later. */
++  snapshotPlayers(): SnapPlayer[] {
++    const out: SnapPlayer[] = [];
++    for (const p of this.players.values()) {
++      if (!p.connected) continue;
++      const snap = this.snapshotPlayer(p.id);
++      if (snap) out.push(snap);
++    }
++    return out;
++  }
++}
++
++export interface ManagerOptions {
++  maxRooms: number;
++  maxPlayersPerRoom: number;
++  graceMs: number;
++}
++
++export type ManagerJoin =
++  | { ok: true; room: Room; id: number; token: string; resumed: boolean }
++  | { ok: false; code: 'room_full' | 'too_many_rooms' };
++
++export class RoomManager {
++  private readonly rooms = new Map<string, Room>();
++
++  constructor(
++    private readonly world: World,
++    private readonly options: ManagerOptions,
++  ) {}
++
++  get roomCount(): number {
++    return this.rooms.size;
++  }
++
++  get playerCount(): number {
++    let n = 0;
++    for (const room of this.rooms.values()) n += room.size;
++    return n;
++  }
++
++  get(roomId: string): Room | undefined {
++    return this.rooms.get(roomId);
++  }
++
++  join(roomId: string, name: string | null, token: string | null): ManagerJoin {
++    let room = this.rooms.get(roomId);
++    if (!room) {
++      if (this.rooms.size >= this.options.maxRooms) return { ok: false, code: 'too_many_rooms' };
++      room = new Room(roomId, this.world, this.options.maxPlayersPerRoom, this.options.graceMs);
++      this.rooms.set(roomId, room);
++    }
++    const result = room.join(name, token);
++    if (!result.ok) {
++      if (room.size === 0) this.rooms.delete(roomId);
++      return result;
++    }
++    return { ...result, room };
++  }
++
++  advance(dt: number): void {
++    for (const room of this.rooms.values()) room.advance(dt);
++  }
++
++  sweep(nowMs: number): void {
++    for (const [id, room] of this.rooms) {
++      room.sweep(nowMs);
++      if (room.size === 0) this.rooms.delete(id);
++    }
++  }
++}
+diff --git a/apps/game-server/src/server.ts b/apps/game-server/src/server.ts
+new file mode 100644
+index 0000000..3d4f030
+--- /dev/null
++++ b/apps/game-server/src/server.ts
+@@ -0,0 +1,280 @@
++/** HTTP + WebSocket server. Authoritative: clients send inputs, the server decides what happened. */
++import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
++import { readFile } from 'node:fs/promises';
++import { WebSocket, WebSocketServer } from 'ws';
++import type { World } from '../../../packages/shared/src/world.ts';
++import {
++  LIMITS, PROTOCOL_VERSION, parseClientMessage, type ErrorCode, type ErrorMessage, type WelcomeMessage,
++} from '../../../packages/shared/src/protocol.ts';
++import { TokenBucket } from './rate-limit.ts';
++import { RoomManager } from './room.ts';
++
++const OPEN = 1;
++/** Protocol violations tolerated per connection before it is closed. */
++export const MAX_STRIKES = 10;
++
++export interface ServerOptions {
++  world: World;
++  port?: number;
++  host?: string;
++  /** Built single-file client served at `/`. */
++  htmlPath?: string;
++  maxPlayersPerRoom?: number;
++  maxRooms?: number;
++  maxConnections?: number;
++  graceMs?: number;
++  helloTimeoutMs?: number;
++  sweepMs?: number;
++  tickHz?: number;
++  snapshotHz?: number;
++  /** Extra browser origins allowed to open a WebSocket. Same-host origins are always allowed. */
++  allowedOrigins?: string[];
++  log?: (event: string, data?: Record<string, unknown>) => void;
++}
++
++export interface GameServer {
++  port: number;
++  rooms: RoomManager;
++  /** Abruptly drops every connection, like a network failure. For tests and chaos checks. */
++  dropConnections(): void;
++  close(): Promise<void>;
++}
++
++interface Conn {
++  ws: WebSocket;
++  bucket: TokenBucket;
++  alive: boolean;
++  strikes: number;
++  roomId: string | null;
++  playerId: number | null;
++  helloTimer: ReturnType<typeof setTimeout> | null;
++}
++
++const key = (roomId: string, playerId: number) => `${roomId}/${playerId}`;
++
++export async function startGameServer(options: ServerOptions): Promise<GameServer> {
++  const tickHz = options.tickHz ?? 60;
++  const snapshotHz = options.snapshotHz ?? 20;
++  const helloTimeoutMs = options.helloTimeoutMs ?? 5000;
++  const maxConnections = options.maxConnections ?? 200;
++  const log = options.log ?? (() => {});
++  const rooms = new RoomManager(options.world, {
++    maxRooms: options.maxRooms ?? 20,
++    maxPlayersPerRoom: options.maxPlayersPerRoom ?? 16,
++    graceMs: options.graceMs ?? 30_000,
++  });
++  const conns = new Set<Conn>();
++  const byPlayer = new Map<string, Conn>();
++
++  const sendText = (conn: Conn, text: string) => {
++    if (conn.ws.readyState !== OPEN) return;
++    if (conn.ws.bufferedAmount > 1_000_000) {
++      conn.ws.terminate(); // Client is not keeping up.
++      return;
++    }
++    conn.ws.send(text);
++  };
++  const fail = (conn: Conn, code: ErrorCode, message: string) => {
++    const error: ErrorMessage = { t: 'error', code, message };
++    sendText(conn, JSON.stringify(error));
++    conn.ws.close(1008, code);
++  };
++  const strike = (conn: Conn, code: ErrorCode, message: string) => {
++    conn.strikes++;
++    if (conn.strikes >= MAX_STRIKES) return fail(conn, 'kicked', 'Too many violations.');
++    const error: ErrorMessage = { t: 'error', code, message };
++    sendText(conn, JSON.stringify(error));
++  };
++
++  const serveHttp = async (req: IncomingMessage, res: ServerResponse) => {
++    const headers = {
++      'x-content-type-options': 'nosniff',
++      'referrer-policy': 'no-referrer',
++      'x-frame-options': 'DENY',
++      'cache-control': 'no-store',
++    };
++    if (req.method !== 'GET' && req.method !== 'HEAD') {
++      res.writeHead(405, { ...headers, allow: 'GET, HEAD' }).end();
++      return;
++    }
++    const path = (req.url ?? '/').split('?')[0];
++    if (path === '/' || path === '/index.html') {
++      try {
++        const body = await readFile(options.htmlPath ?? '');
++        res.writeHead(200, { ...headers, 'content-type': 'text/html; charset=utf-8' }).end(req.method === 'HEAD' ? undefined : body);
++      } catch {
++        res.writeHead(503, { ...headers, 'content-type': 'text/plain' }).end('Client build not found. Run: npm run build');
++      }
++      return;
++    }
++    if (path === '/healthz') {
++      res.writeHead(200, { ...headers, 'content-type': 'application/json' })
++        .end(JSON.stringify({ ok: true, rooms: rooms.roomCount, players: rooms.playerCount }));
++      return;
++    }
++    res.writeHead(404, headers).end();
++  };
++
++  const http = createServer((req, res) => {
++    serveHttp(req, res).catch(() => {
++      if (!res.headersSent) res.writeHead(500);
++      res.end();
++    });
++  });
++  const wss = new WebSocketServer({ noServer: true, maxPayload: LIMITS.maxMessageBytes, perMessageDeflate: false });
++
++  const originAllowed = (req: IncomingMessage): boolean => {
++    const origin = req.headers.origin;
++    if (origin === undefined) return true; // Not a browser. Real auth arrives with accounts.
++    if (options.allowedOrigins?.includes(origin)) return true;
++    try {
++      return new URL(origin).host === req.headers.host;
++    } catch {
++      return false;
++    }
++  };
++
++  http.on('upgrade', (req, socket, head) => {
++    const reject = (status: string) => {
++      socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
++      socket.destroy();
++    };
++    let pathname: string;
++    try {
++      pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
++    } catch {
++      return reject('400 Bad Request');
++    }
++    if (pathname !== '/ws') return reject('404 Not Found');
++    if (!originAllowed(req)) return reject('403 Forbidden');
++    if (conns.size >= maxConnections) return reject('503 Service Unavailable');
++    wss.handleUpgrade(req, socket, head, (ws) => onConnection(ws));
++  });
++
++  function onConnection(ws: WebSocket) {
++    const conn: Conn = {
++      ws, bucket: new TokenBucket(60, 40), alive: true, strikes: 0, roomId: null, playerId: null, helloTimer: null,
++    };
++    conns.add(conn);
++    conn.helloTimer = setTimeout(() => fail(conn, 'timeout', 'No hello received.'), helloTimeoutMs);
++
++    ws.on('pong', () => {
++      conn.alive = true;
++    });
++    ws.on('error', () => ws.terminate());
++    ws.on('message', (data, isBinary) => {
++      if (isBinary) return fail(conn, 'bad_message', 'Binary frames are not supported.');
++      if (!conn.bucket.take(Date.now())) return strike(conn, 'rate_limited', 'Too many messages.');
++      const parsed = parseClientMessage(data.toString('utf8'));
++      if (!parsed.ok) return strike(conn, 'bad_message', parsed.reason);
++      const msg = parsed.value;
++
++      if (msg.t === 'hello') {
++        if (conn.playerId !== null) return strike(conn, 'bad_message', 'Already joined.');
++        if (msg.v !== PROTOCOL_VERSION) return fail(conn, 'bad_version', `Protocol version ${PROTOCOL_VERSION} required.`);
++        const joined = rooms.join(msg.room, msg.name, msg.token);
++        if (!joined.ok) {
++          return fail(conn, joined.code, joined.code === 'room_full' ? 'Room is full.' : 'Too many rooms.');
++        }
++        if (conn.helloTimer) clearTimeout(conn.helloTimer);
++        conn.helloTimer = null;
++        conn.roomId = joined.room.id;
++        conn.playerId = joined.id;
++        const k = key(joined.room.id, joined.id);
++        const previous = byPlayer.get(k);
++        byPlayer.set(k, conn);
++        if (previous && previous !== conn) fail(previous, 'replaced', 'This session was opened somewhere else.');
++        const you = joined.room.snapshotPlayer(joined.id);
++        if (!you) return fail(conn, 'bad_message', 'Join failed.');
++        const welcome: WelcomeMessage = {
++          t: 'welcome', v: PROTOCOL_VERSION, id: joined.id, token: joined.token, room: joined.room.id,
++          resumed: joined.resumed, tickHz, snapshotHz, you, players: joined.room.snapshotPlayers(),
++        };
++        sendText(conn, JSON.stringify(welcome));
++        log('join', { room: joined.room.id, id: joined.id, resumed: joined.resumed });
++        return;
++      }
++
++      if (conn.roomId === null || conn.playerId === null) return strike(conn, 'not_joined', 'Send hello first.');
++      const room = rooms.get(conn.roomId);
++      const result = room?.handleInputs(conn.playerId, msg.inputs);
++      if (!result || !result.ok) strike(conn, 'bad_message', result && !result.ok ? result.reason : 'Room not found.');
++    });
++    ws.on('close', () => {
++      if (conn.helloTimer) clearTimeout(conn.helloTimer);
++      conns.delete(conn);
++      if (conn.roomId === null || conn.playerId === null) return;
++      const k = key(conn.roomId, conn.playerId);
++      // A newer connection may already own this player (session takeover).
++      if (byPlayer.get(k) !== conn) return;
++      byPlayer.delete(k);
++      rooms.get(conn.roomId)?.detach(conn.playerId, Date.now());
++      log('leave', { room: conn.roomId, id: conn.playerId });
++    });
++  }
++
++  let last = performance.now();
++  let sinceSnapshot = 0;
++  const simTimer = setInterval(() => {
++    const now = performance.now();
++    const dt = Math.min((now - last) / 1000, 0.1);
++    last = now;
++    rooms.advance(dt);
++    sinceSnapshot += dt;
++    if (sinceSnapshot + 1e-9 < 1 / snapshotHz) return;
++    sinceSnapshot = 0;
++    const cache = new Map<string, string>();
++    for (const conn of conns) {
++      if (conn.roomId === null || conn.playerId === null) continue;
++      const room = rooms.get(conn.roomId);
++      if (!room) continue;
++      let players = cache.get(room.id);
++      if (players === undefined) {
++        players = JSON.stringify(room.snapshotPlayers());
++        cache.set(room.id, players);
++      }
++      sendText(conn, `{"t":"snap","tick":${room.tick},"ack":${room.ack(conn.playerId)},"players":${players}}`);
++    }
++  }, Math.round(1000 / tickHz));
++
++  const sweepTimer = setInterval(() => rooms.sweep(Date.now()), options.sweepMs ?? 1000);
++  const heartbeat = setInterval(() => {
++    for (const conn of conns) {
++      if (!conn.alive) {
++        conn.ws.terminate();
++        continue;
++      }
++      conn.alive = false;
++      conn.ws.ping();
++    }
++  }, 10_000);
++
++  await new Promise<void>((resolve, reject) => {
++    http.once('error', reject);
++    http.listen(options.port ?? 0, options.host ?? '127.0.0.1', resolve);
++  });
++  const address = http.address();
++  const port = typeof address === 'object' && address ? address.port : 0;
++
++  return {
++    port,
++    rooms,
++    dropConnections() {
++      for (const conn of conns) conn.ws.terminate();
++    },
++    close() {
++      clearInterval(simTimer);
++      clearInterval(sweepTimer);
++      clearInterval(heartbeat);
++      for (const conn of conns) {
++        if (conn.helloTimer) clearTimeout(conn.helloTimer);
++        conn.ws.terminate();
++      }
++      wss.close();
++      return new Promise<void>((resolve) => {
++        http.close(() => resolve());
++        http.closeAllConnections();
++      });
++    },
++  };
++}
+diff --git a/apps/game-server/src/ws.d.ts b/apps/game-server/src/ws.d.ts
+new file mode 100644
+index 0000000..1f61fff
+--- /dev/null
++++ b/apps/game-server/src/ws.d.ts
+@@ -0,0 +1,32 @@
++// Temporary minimal typings for the parts of `ws` we use. Delete this file once @types/ws can be installed.
++declare module 'ws' {
++  import type { IncomingMessage } from 'node:http';
++  import type { Duplex } from 'node:stream';
++
++  export class WebSocket {
++    constructor(address: string, options?: { origin?: string; headers?: Record<string, string> });
++    readonly readyState: number;
++    readonly bufferedAmount: number;
++    send(data: string): void;
++    close(code?: number, reason?: string): void;
++    terminate(): void;
++    ping(): void;
++    on(event: 'message', listener: (data: Buffer, isBinary: boolean) => void): this;
++    on(event: 'close', listener: (code: number, reason: Buffer) => void): this;
++    on(event: 'open' | 'pong', listener: () => void): this;
++    on(event: 'error', listener: (error: Error) => void): this;
++    on(event: 'unexpected-response', listener: (request: unknown, response: IncomingMessage) => void): this;
++  }
++
++  export class WebSocketServer {
++    constructor(options: { noServer: true; maxPayload?: number; perMessageDeflate?: boolean });
++    readonly clients: Set<WebSocket>;
++    handleUpgrade(
++      request: IncomingMessage,
++      socket: Duplex,
++      head: Buffer,
++      callback: (socket: WebSocket, request: IncomingMessage) => void,
++    ): void;
++    close(callback?: () => void): void;
++  }
++}
+diff --git a/apps/game-server/test/room.test.ts b/apps/game-server/test/room.test.ts
+new file mode 100644
+index 0000000..b46eb6d
+--- /dev/null
++++ b/apps/game-server/test/room.test.ts
+@@ -0,0 +1,178 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { parseWorld } from '../../../packages/shared/src/world.ts';
++import type { InputCmd } from '../../../packages/shared/src/protocol.ts';
++import { FIXED_DT, TUNING, stepPlayer } from '../../../packages/game-core/src/movement.ts';
++import { BUDGET_CAP, MAX_QUEUE, Room, RoomManager, sanitizeName, spawnState } from '../src/room.ts';
++import { TokenBucket } from '../src/rate-limit.ts';
++import fixture from '../../web/content/world.dev.json' with { type: 'json' };
++
++const world = parseWorld(fixture);
++const cmd = (seq: number, over: Partial<InputCmd> = {}): InputCmd => ({
++  seq, strafe: 0, forward: 1, run: true, jump: false, yaw: 0, ...over,
++});
++const batch = (from: number, count: number) => Array.from({ length: count }, (_, i) => cmd(from + i));
++const room = (max = 4, grace = 1000) => new Room('r', world, max, grace);
++const join = (r: Room, name: string | null = null, token: string | null = null) => {
++  const out = r.join(name, token);
++  assert.ok(out.ok);
++  return out;
++};
++const pos = (r: Room, id: number) => r.snapshotPlayer(id)!;
++
++test('every spawn slot is free of solid blocks', () => {
++  for (let slot = 0; slot < 16; slot++) {
++    const s = spawnState(world, slot);
++    const settled = stepPlayer(s, { strafe: 0, forward: 0, run: false, jump: false, cameraYaw: 0 }, world);
++    assert.deepEqual([settled.x, settled.y, settled.z], [s.x, 0, s.z], `slot ${slot}`);
++  }
++});
++test('players get distinct ids, tokens and spawn points', () => {
++  const r = room();
++  const a = join(r);
++  const b = join(r);
++  assert.notEqual(a.id, b.id);
++  assert.notEqual(a.token, b.token);
++  assert.match(a.token, /^[0-9a-f]{32}$/);
++  assert.notEqual(pos(r, a.id).x, pos(r, b.id).x);
++});
++test('room refuses players beyond capacity', () => {
++  const r = room(2);
++  join(r);
++  join(r);
++  assert.deepEqual(r.join(null, null), { ok: false, code: 'room_full' });
++});
++test('names are sanitised', () => {
++  assert.equal(sanitizeName('<b>Chix</b>  dev'), 'bChixb dev');
++  assert.equal(sanitizeName('x'.repeat(40)), 'x'.repeat(16));
++  assert.equal(sanitizeName('!!!'), null);
++  const r = room();
++  assert.equal(pos(r, join(r, '???').id).name, 'Guest-1');
++});
++
++test('inputs are simulated at real time, not at the rate they arrive', () => {
++  const r = room();
++  const { id } = join(r);
++  assert.ok(r.handleInputs(id, batch(1, 20)).ok);
++  r.advance(FIXED_DT);
++  assert.equal(r.ack(id), 1);
++  r.advance(FIXED_DT * 4);
++  assert.equal(r.ack(id), 5);
++  const startZ = spawnState(world, 0).z;
++  assert.ok(Math.abs(startZ - pos(r, id).z - 5 * TUNING.runSpeed * FIXED_DT) < 0.01);
++});
++test('a burst of inputs cannot beat real time', () => {
++  const r = room();
++  const { id } = join(r);
++  let next = 1;
++  for (let i = 0; i < 5; i++) {
++    r.handleInputs(id, batch(next, 20));
++    next += 20;
++  }
++  r.advance(0.1); // far fewer than the 100 sent inputs are allowed to run
++  const moved = spawnState(world, 0).z - pos(r, id).z;
++  assert.ok(moved <= TUNING.runSpeed * (0.1 + FIXED_DT), `moved ${moved}`);
++});
++test('idle time cannot be banked beyond the cap', () => {
++  const r = room();
++  const { id } = join(r);
++  for (let i = 0; i < 100; i++) r.advance(0.1); // ten idle seconds
++  r.handleInputs(id, batch(1, 20));
++  r.advance(0.001);
++  const moved = spawnState(world, 0).z - pos(r, id).z;
++  assert.ok(moved <= TUNING.runSpeed * (BUDGET_CAP + FIXED_DT), `moved ${moved}`);
++});
++test('queue is capped and sequence numbers stay consistent', () => {
++  const r = room();
++  const { id } = join(r);
++  const out = r.handleInputs(id, batch(1, 20));
++  assert.ok(out.ok);
++  const more = r.handleInputs(id, batch(21, 20));
++  assert.deepEqual(more, { ok: true, dropped: 20 + 20 - MAX_QUEUE });
++  assert.equal(r.handleInputs(id, [cmd(41)]).ok, true);
++});
++test('repeated, out-of-order or non-increasing sequences are rejected whole', () => {
++  const r = room();
++  const { id } = join(r);
++  assert.ok(r.handleInputs(id, batch(1, 3)).ok);
++  assert.equal(r.handleInputs(id, [cmd(3)]).ok, false);
++  assert.equal(r.handleInputs(id, [cmd(2), cmd(5)]).ok, false);
++  assert.equal(r.handleInputs(id, [cmd(5), cmd(4)]).ok, false);
++  assert.equal(r.handleInputs(id, [cmd(4), cmd(5)]).ok, true);
++});
++test('unknown or disconnected players cannot send inputs', () => {
++  const r = room();
++  assert.equal(r.handleInputs(99, [cmd(1)]).ok, false);
++  const { id } = join(r);
++  r.detach(id, 0);
++  assert.equal(r.handleInputs(id, [cmd(1)]).ok, false);
++});
++
++test('disconnect hides the player, keeps their place, and resume restores it', () => {
++  const r = room();
++  const a = join(r);
++  const b = join(r);
++  r.handleInputs(a.id, batch(1, 10));
++  for (let i = 0; i < 10; i++) r.advance(FIXED_DT);
++  const before = pos(r, a.id);
++  r.detach(a.id, 100);
++  assert.deepEqual(r.snapshotPlayers().map((p) => p.id), [b.id]);
++  for (let i = 0; i < 30; i++) r.advance(FIXED_DT);
++  assert.deepEqual(pos(r, a.id), before);
++  const back = join(r, null, a.token);
++  assert.equal(back.resumed, true);
++  assert.equal(back.id, a.id);
++  assert.equal(r.ack(a.id), 0);
++  assert.ok(r.handleInputs(a.id, [cmd(1)]).ok); // numbering restarts
++  assert.equal(r.snapshotPlayers().length, 2);
++});
++test('grace period expiry removes the player; the old token then gives a fresh player', () => {
++  const r = room(4, 1000);
++  const a = join(r);
++  r.detach(a.id, 0);
++  assert.deepEqual(r.sweep(999), []);
++  assert.deepEqual(r.sweep(1000), [a.id]);
++  const again = join(r, null, a.token);
++  assert.equal(again.resumed, false);
++  assert.notEqual(again.token, a.token);
++});
++test('a wrong token never resumes someone else', () => {
++  const r = room();
++  const a = join(r);
++  r.detach(a.id, 0);
++  const forged = join(r, null, 'f'.repeat(32));
++  assert.equal(forged.resumed, false);
++  assert.notEqual(forged.id, a.id);
++});
++
++test('rooms are isolated and tokens do not cross rooms', () => {
++  const m = new RoomManager(world, { maxRooms: 2, maxPlayersPerRoom: 2, graceMs: 1000 });
++  const a = m.join('alpha', null, null);
++  assert.ok(a.ok);
++  const b = m.join('beta', null, a.token);
++  assert.ok(b.ok);
++  assert.equal(b.resumed, false);
++  a.room.handleInputs(a.id, batch(1, 5));
++  m.advance(FIXED_DT);
++  assert.equal(b.room.ack(b.id), 0);
++  assert.deepEqual(b.room.snapshotPlayers().map((p) => p.id), [b.id]);
++  assert.equal(m.join('gamma', null, null).ok, false);
++});
++test('empty rooms are discarded and a full room is not left behind', () => {
++  const m = new RoomManager(world, { maxRooms: 1, maxPlayersPerRoom: 1, graceMs: 10 });
++  const a = m.join('alpha', null, null);
++  assert.ok(a.ok);
++  assert.deepEqual(m.join('alpha', null, null), { ok: false, code: 'room_full' });
++  a.room.detach(a.id, 0);
++  m.sweep(100);
++  assert.equal(m.roomCount, 0);
++  assert.ok(m.join('beta', null, null).ok);
++});
++
++test('token bucket allows a burst, then refills over time', () => {
++  const b = new TokenBucket(3, 2);
++  assert.deepEqual([b.take(0), b.take(0), b.take(0), b.take(0)], [true, true, true, false]);
++  assert.equal(b.take(500), true);
++  assert.equal(b.take(500), false);
++  assert.equal(b.take(10_000), true);
++});
+diff --git a/apps/game-server/test/server.test.ts b/apps/game-server/test/server.test.ts
+new file mode 100644
+index 0000000..02cd290
+--- /dev/null
++++ b/apps/game-server/test/server.test.ts
+@@ -0,0 +1,343 @@
++import { test, after } from 'node:test';
++import assert from 'node:assert/strict';
++import { mkdtemp, writeFile, rm } from 'node:fs/promises';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { WebSocket } from 'ws';
++import { parseWorld } from '../../../packages/shared/src/world.ts';
++import {
++  PROTOCOL_VERSION, parseServerMessage, type InputCmd, type ServerMessage, type SnapPlayer, type WelcomeMessage,
++} from '../../../packages/shared/src/protocol.ts';
++import { TUNING } from '../../../packages/game-core/src/movement.ts';
++import { MAX_STRIKES, startGameServer, type GameServer, type ServerOptions } from '../src/server.ts';
++import { spawnState } from '../src/room.ts';
++import fixture from '../../web/content/world.dev.json' with { type: 'json' };
++
++const world = parseWorld(fixture);
++const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
++const dir = await mkdtemp(join(tmpdir(), 'genz-'));
++const htmlPath = join(dir, 'index.html');
++await writeFile(htmlPath, '<!doctype html><title>test</title>');
++after(() => rm(dir, { recursive: true, force: true }));
++
++async function withServer(fn: (s: GameServer) => Promise<void>, over: Partial<ServerOptions> = {}) {
++  const server = await startGameServer({
++    world, htmlPath, helloTimeoutMs: 400, graceMs: 400, sweepMs: 50, maxPlayersPerRoom: 4, ...over,
++  });
++  try {
++    await fn(server);
++  } finally {
++    await server.close();
++  }
++}
++
++class Client {
++  msgs: ServerMessage[] = [];
++  closeCode: number | null = null;
++  invalid: string[] = [];
++  private constructor(readonly ws: WebSocket) {
++    ws.on('message', (data) => {
++      const parsed = parseServerMessage(data.toString('utf8'));
++      if (parsed.ok) this.msgs.push(parsed.value);
++      else this.invalid.push(parsed.reason); // The server must only send valid messages.
++    });
++    ws.on('close', (code) => (this.closeCode = code));
++  }
++  static connect(port: number, origin?: string): Promise<Client> {
++    return new Promise((resolve, reject) => {
++      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, origin ? { origin } : undefined);
++      const client = new Client(ws);
++      ws.on('open', () => resolve(client));
++      ws.on('error', reject);
++    });
++  }
++  send(msg: unknown) {
++    this.ws.send(JSON.stringify(msg));
++  }
++  hello(over: Record<string, unknown> = {}) {
++    this.send({ t: 'hello', v: PROTOCOL_VERSION, room: 'main', ...over });
++  }
++  async until<T>(pick: (m: ServerMessage) => T | false | undefined, ms = 3000): Promise<T> {
++    const end = Date.now() + ms;
++    for (;;) {
++      for (const m of this.msgs) {
++        const hit = pick(m);
++        if (hit) return hit;
++      }
++      if (Date.now() > end) throw new Error(`timed out; got ${JSON.stringify(this.msgs.slice(-3))}`);
++      await sleep(10);
++    }
++  }
++  welcome(): Promise<WelcomeMessage> {
++    return this.until((m) => m.t === 'welcome' && m);
++  }
++  errorCode(code: string) {
++    return this.until((m) => m.t === 'error' && m.code === code && m);
++  }
++  async closed(ms = 3000) {
++    const end = Date.now() + ms;
++    while (this.closeCode === null) {
++      if (Date.now() > end) throw new Error('socket did not close');
++      await sleep(10);
++    }
++    return this.closeCode;
++  }
++  me(id: number): SnapPlayer | undefined {
++    for (let i = this.msgs.length - 1; i >= 0; i--) {
++      const m = this.msgs[i]!;
++      if (m.t === 'snap') return m.players.find((p) => p.id === id);
++    }
++    return undefined;
++  }
++}
++const inputs = (from: number, count: number, over: Partial<InputCmd> = {}): InputCmd[] =>
++  Array.from({ length: count }, (_, i) => ({ seq: from + i, strafe: 0, forward: 1, run: false, jump: false, yaw: 0, ...over }));
++
++test('two clients join, see each other, and one sees the other move', () =>
++  withServer(async (s) => {
++    const a = await Client.connect(s.port);
++    a.hello({ name: 'Ada' });
++    const wa = await a.welcome();
++    assert.equal(wa.players.length, 1);
++    const b = await Client.connect(s.port);
++    b.hello({ name: 'Bayo' });
++    const wb = await b.welcome();
++    assert.equal(wb.players.length, 2);
++    await a.until((m) => m.t === 'snap' && m.players.length === 2);
++
++    const startZ = spawnState(world, 0).z;
++    a.send({ t: 'input', inputs: inputs(1, 20) });
++    await b.until((m) => m.t === 'snap' && (m.players.find((p) => p.id === wa.id)?.z ?? startZ) < startZ - 1);
++    await a.until((m) => m.t === 'snap' && m.ack === 20);
++    assert.equal(b.me(wa.id)?.name, 'Ada');
++    assert.deepEqual([a.invalid, b.invalid], [[], []]);
++  }));
++
++test('malformed and out-of-range input is rejected and does not move the player', () =>
++  withServer(async (s) => {
++    const c = await Client.connect(s.port);
++    c.hello();
++    const w = await c.welcome();
++    const before = { ...(await c.until((m) => m.t === 'snap' && m.players[0])) };
++    c.ws.send('not json');
++    await c.errorCode('bad_message');
++    c.send({ t: 'input', inputs: inputs(1, 1, { forward: 50 }) });
++    c.send({ t: 'input', inputs: inputs(1, 1, { yaw: Number.NaN }) });
++    c.send({ t: 'teleport', x: 9999 });
++    await sleep(200);
++    const now = c.me(w.id)!;
++    assert.deepEqual([now.x, now.z], [before.x, before.z]);
++    assert.ok(c.msgs.filter((m) => m.t === 'error').length >= 3);
++  }));
++
++test('repeated sequence numbers are rejected', () =>
++  withServer(async (s) => {
++    const c = await Client.connect(s.port);
++    c.hello();
++    await c.welcome();
++    c.send({ t: 'input', inputs: inputs(1, 3) });
++    c.send({ t: 'input', inputs: inputs(2, 1) });
++    const err = await c.errorCode('bad_message');
++    assert.match(err.message, /sequence/);
++  }));
++
++test('persistent violations get the connection closed', () =>
++  withServer(async (s) => {
++    const c = await Client.connect(s.port);
++    c.hello();
++    await c.welcome();
++    for (let i = 0; i < MAX_STRIKES + 2; i++) c.ws.send('garbage');
++    assert.equal(await c.closed(), 1008);
++    await c.errorCode('kicked');
++  }));
++
++test('flooding inputs cannot make a player outrun real time', () =>
++  withServer(async (s) => {
++    const c = await Client.connect(s.port);
++    c.hello();
++    const w = await c.welcome();
++    const startZ = spawnState(world, 0).z;
++    const t0 = Date.now();
++    let seq = 1;
++    for (let i = 0; i < 50; i++) {
++      c.send({ t: 'input', inputs: inputs(seq, 20, { run: true }) });
++      seq += 20;
++    }
++    await sleep(600);
++    const elapsed = (Date.now() - t0) / 1000;
++    const moved = startZ - c.me(w.id)!.z;
++    assert.ok(moved <= TUNING.runSpeed * (elapsed + 0.15), `moved ${moved} in ${elapsed}s`);
++    assert.ok(moved > 0);
++  }));
++
++test('message flood is rate limited', () =>
++  withServer(async (s) => {
++    const c = await Client.connect(s.port);
++    c.hello();
++    await c.welcome();
++    for (let i = 0; i < 300; i++) c.send({ t: 'input', inputs: inputs(1000 + i, 1) });
++    await c.errorCode('rate_limited');
++    assert.equal(await c.closed(), 1008);
++  }));
++
++test('oversized messages are refused', () =>
++  withServer(async (s) => {
++    const c = await Client.connect(s.port);
++    c.ws.send('x'.repeat(5000));
++    assert.equal(await c.closed(), 1009);
++  }));
++
++test('input before hello is refused, and silence is timed out', () =>
++  withServer(async (s) => {
++    const early = await Client.connect(s.port);
++    early.send({ t: 'input', inputs: inputs(1, 1) });
++    await early.errorCode('not_joined');
++    const silent = await Client.connect(s.port);
++    await silent.errorCode('timeout');
++    assert.equal(await silent.closed(), 1008);
++  }));
++
++test('wrong protocol version is refused', () =>
++  withServer(async (s) => {
++    const c = await Client.connect(s.port);
++    c.hello({ v: PROTOCOL_VERSION + 1 });
++    await c.errorCode('bad_version');
++  }));
++
++test('reconnecting with the token restores identity and position; others see them vanish and return', () =>
++  withServer(async (s) => {
++    const a = await Client.connect(s.port);
++    a.hello({ name: 'Ada' });
++    const wa = await a.welcome();
++    const b = await Client.connect(s.port);
++    b.hello();
++    await b.welcome();
++    a.send({ t: 'input', inputs: inputs(1, 15) });
++    await a.until((m) => m.t === 'snap' && m.ack === 15);
++    const last = a.me(wa.id)!;
++    a.ws.terminate();
++    await b.until((m) => m.t === 'snap' && m.players.length === 1);
++
++    const again = await Client.connect(s.port);
++    again.hello({ token: wa.token });
++    const w2 = await again.welcome();
++    assert.equal(w2.resumed, true);
++    assert.equal(w2.id, wa.id);
++    assert.deepEqual([w2.you.x, w2.you.z], [last.x, last.z]);
++    await b.until((m) => m.t === 'snap' && m.players.length === 2);
++    again.send({ t: 'input', inputs: inputs(1, 1) }); // numbering restarts at 1
++    await again.until((m) => m.t === 'snap' && m.ack === 1);
++  }));
++
++test('after the grace period the token no longer resumes anything', () =>
++  withServer(async (s) => {
++    const a = await Client.connect(s.port);
++    a.hello();
++    const wa = await a.welcome();
++    a.ws.terminate();
++    await sleep(700);
++    const again = await Client.connect(s.port);
++    again.hello({ token: wa.token });
++    assert.equal((await again.welcome()).resumed, false);
++  }));
++
++test('a second connection with the same token replaces the first', () =>
++  withServer(async (s) => {
++    const first = await Client.connect(s.port);
++    first.hello();
++    const w = await first.welcome();
++    const second = await Client.connect(s.port);
++    second.hello({ token: w.token });
++    assert.equal((await second.welcome()).resumed, true);
++    await first.errorCode('replaced');
++    await first.closed();
++    await sleep(100);
++    assert.equal(s.rooms.get('main')?.snapshotPlayers().length, 1); // still present: not detached by the old socket
++  }));
++
++test('rooms are isolated and tokens do not cross rooms', () =>
++  withServer(async (s) => {
++    const a = await Client.connect(s.port);
++    a.hello({ room: 'alpha' });
++    const wa = await a.welcome();
++    const b = await Client.connect(s.port);
++    b.hello({ room: 'beta', token: wa.token });
++    const wb = await b.welcome();
++    assert.equal(wb.resumed, false);
++    a.send({ t: 'input', inputs: inputs(1, 10) });
++    await a.until((m) => m.t === 'snap' && m.ack === 10);
++    const lastB = [...b.msgs].reverse().find((m) => m.t === 'snap');
++    assert.ok(lastB && lastB.t === 'snap');
++    assert.deepEqual(lastB.players.map((p) => p.id), [wb.id]);
++    assert.equal(lastB.ack, 0);
++    // Same id and spawn slot in both rooms: only A's player may have moved.
++    assert.ok(a.me(wa.id)!.z < spawnState(world, 0).z - 0.5);
++    assert.equal(b.me(wb.id)!.z, spawnState(world, 0).z);
++  }));
++
++test('a full room turns players away', () =>
++  withServer(async (s) => {
++    const a = await Client.connect(s.port);
++    a.hello();
++    await a.welcome();
++    const b = await Client.connect(s.port);
++    b.hello();
++    await b.welcome();
++    const c = await Client.connect(s.port);
++    c.hello();
++    await c.errorCode('room_full');
++    assert.equal(await c.closed(), 1008);
++  }, { maxPlayersPerRoom: 2 }));
++
++test('cross-site WebSocket origins are refused; same-site and non-browser clients are allowed', () =>
++  withServer(async (s) => {
++    await assert.rejects(Client.connect(s.port, 'https://evil.example'));
++    const same = await Client.connect(s.port, `http://127.0.0.1:${s.port}`);
++    same.hello();
++    await same.welcome();
++    const bare = await Client.connect(s.port);
++    bare.hello();
++    await bare.welcome();
++    await assert.rejects(new Promise((resolve, reject) => {
++      const ws = new WebSocket(`ws://127.0.0.1:${s.port}/elsewhere`);
++      ws.on('open', () => resolve(undefined));
++      ws.on('error', reject);
++    }));
++  }));
++
++test('an explicitly allowed origin is accepted', () =>
++  withServer(async (s) => {
++    const c = await Client.connect(s.port, 'https://play.example');
++    c.hello();
++    await c.welcome();
++  }, { allowedOrigins: ['https://play.example'] }));
++
++test('http: serves the client with security headers; other routes and methods are refused', () =>
++  withServer(async (s) => {
++    const base = `http://127.0.0.1:${s.port}`;
++    const page = await fetch(`${base}/`);
++    assert.equal(page.status, 200);
++    assert.equal(page.headers.get('x-content-type-options'), 'nosniff');
++    assert.match(await page.text(), /<title>test<\/title>/);
++    assert.equal((await fetch(`${base}/secret`)).status, 404);
++    assert.equal((await fetch(`${base}/`, { method: 'POST' })).status, 405);
++    const health = (await (await fetch(`${base}/healthz`)).json()) as { ok: boolean; players: number };
++    assert.deepEqual([health.ok, health.players], [true, 0]);
++  }));
++
++test('http: missing client build gives a clear 503', () =>
++  withServer(async (s) => {
++    assert.equal((await fetch(`http://127.0.0.1:${s.port}/`)).status, 503);
++  }, { htmlPath: join(dir, 'missing.html') }));
++
++test('dropConnections simulates a network failure and players can resume', () =>
++  withServer(async (s) => {
++    const a = await Client.connect(s.port);
++    a.hello();
++    const w = await a.welcome();
++    s.dropConnections();
++    await a.closed();
++    const again = await Client.connect(s.port);
++    again.hello({ token: w.token });
++    assert.equal((await again.welcome()).id, w.id);
++  }));
+diff --git a/apps/web/index.html b/apps/web/index.html
+index 53cc9f8..7e35731 100644
+--- a/apps/web/index.html
++++ b/apps/web/index.html
+@@ -13,6 +13,8 @@
+   <button id="open-menu" type="button">Settings</button>
+ </header>
+ <p id="help">Move: WASD · Run: Shift · Jump: Space · Use: E · Drag: look (default keys)</p>
++<div id="net" role="status"></div>
++<ul id="players" aria-label="Players online"></ul>
+ <div id="prompt" role="status" hidden></div>
+ <div id="message" role="status" hidden></div>
+ <div id="error" role="alert" hidden></div>
+@@ -28,6 +30,7 @@
+   <form method="dialog">
+     <h2>Settings</h2>
+     <label>Camera sensitivity <input id="sensitivity" type="range" min="0.3" max="2.5" step="0.1"></label>
++    <label>Display name <input id="name" maxlength="16" autocomplete="off" placeholder="Guest"></label>
+     <label>Graphics <select id="quality"><option value="0.5">Low</option><option value="0.75">Medium</option><option value="1">High</option></select></label>
+     <label><input id="reduced" type="checkbox"> Reduced effects (no fog)</label>
+     <p>Keys (tap one to change)</p>
+diff --git a/apps/web/src/main.ts b/apps/web/src/main.ts
+index fc21f72..52b8b4c 100644
+--- a/apps/web/src/main.ts
++++ b/apps/web/src/main.ts
+@@ -1,16 +1,38 @@
+ import { parseWorld, type Vec3 } from '../../../packages/shared/src/world.ts';
++import { DEFAULT_ROOM, type InputCmd, type SnapPlayer } from '../../../packages/shared/src/protocol.ts';
+ import { cameraPosition } from '../../../packages/game-core/src/camera.ts';
++import { sampleTrack, type TrackSample } from '../../../packages/game-core/src/interpolation.ts';
+ import { findInteractable } from '../../../packages/game-core/src/interaction.ts';
+-import { FIXED_DT, spawnPlayer, stepPlayer } from '../../../packages/game-core/src/movement.ts';
++import { FIXED_DT, spawnPlayer, stepPlayer, type PlayerState } from '../../../packages/game-core/src/movement.ts';
++import { Predictor } from '../../../packages/game-core/src/prediction.ts';
+ import content from '../content/world.dev.json';
+ import { createInput } from './input.ts';
+ import { createMenu } from './menu.ts';
++import { createNet, type Net, type NetStatus } from './net.ts';
+ import { createRenderer, type DrawBox } from './renderer.ts';
+ import { loadSettings } from './settings.ts';
+ import { createTelemetry } from './telemetry.ts';
+-import { avatarBoxes, worldBoxes } from './scene.ts';
++import { avatarBoxes, remoteShirt, worldBoxes } from './scene.ts';
+ 
+ const el = (id: string) => document.getElementById(id)!;
++/** Other players are drawn this far in the past so there are two snapshots to blend between. */
++const INTERPOLATION_MS = 100;
++const SEND_INTERVAL_MS = 50;
++const MAX_INPUTS_PER_MESSAGE = 20;
++
++interface Remote {
++  name: string;
++  samples: TrackSample[];
++  stride: number;
++  lastX: number;
++  lastZ: number;
++}
++
++const wrapYaw = (yaw: number) => {
++  const turn = 2 * Math.PI;
++  return ((((yaw + Math.PI) % turn) + turn) % turn) - Math.PI;
++};
++const toState = (p: SnapPlayer): PlayerState => ({ x: p.x, y: p.y, z: p.z, vy: p.vy, facing: p.facing, grounded: p.grounded });
+ 
+ function start() {
+   const world = parseWorld(content);
+@@ -25,6 +47,75 @@ function start() {
+ 
+   el('world-name').textContent = world.name;
+   let player = spawnPlayer(world);
++  const predictor = new Predictor(world, player);
++  const remotes = new Map<number, Remote>();
++  const unsent: InputCmd[] = [];
++  let myId = -1;
++  let myName = '';
++  let rosterKey = '';
++  let lastSend = 0;
++
++  // Multiplayer needs the page to be served by the game server. A local file just plays alone.
++  const served = location.protocol === 'http:' || location.protocol === 'https:';
++  let mode: NetStatus = served ? 'connecting' : 'solo';
++  let net: Net | null = null;
++
++  const renderRoster = () => {
++    const entries = [...remotes].sort((a, b) => a[0] - b[0]);
++    const key = [myName, ...entries.map(([id, r]) => `${id}:${r.name}`)].join('|');
++    if (key === rosterKey) return;
++    rosterKey = key;
++    const items = [`${myName} (you)`, ...entries.map(([, r]) => r.name)].map((text) => {
++      const li = document.createElement('li');
++      li.textContent = text; // Names are user-controlled: never use innerHTML.
++      return li;
++    });
++    el('players').replaceChildren(...(mode === 'online' ? items : []));
++    if (mode === 'online') el('net').textContent = `Online · ${items.length} ${items.length === 1 ? 'player' : 'players'}`;
++  };
++
++  if (served) {
++    const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
++    net = createNet(`${scheme}://${location.host}/ws`, DEFAULT_ROOM, settings.name.trim() || null, {
++      onWelcome(msg) {
++        myId = msg.id;
++        myName = msg.you.name;
++        predictor.reset(toState(msg.you));
++        player = predictor.state;
++        unsent.length = 0;
++        remotes.clear();
++        rosterKey = '';
++      },
++      onSnapshot(msg) {
++        const received = performance.now();
++        const seen = new Set<number>();
++        for (const p of msg.players) {
++          if (p.id === myId) {
++            if (predictor.reconcile(toState(p), msg.ack)) player = predictor.state;
++            continue;
++          }
++          seen.add(p.id);
++          let remote = remotes.get(p.id);
++          if (!remote) {
++            remote = { name: p.name, samples: [], stride: 0, lastX: p.x, lastZ: p.z };
++            remotes.set(p.id, remote);
++          }
++          remote.name = p.name;
++          remote.samples.push({ t: received, x: p.x, y: p.y, z: p.z, facing: p.facing });
++          while (remote.samples.length > 2 && remote.samples[0]!.t < received - 1000) remote.samples.shift();
++        }
++        for (const id of [...remotes.keys()]) if (!seen.has(id)) remotes.delete(id);
++        renderRoster();
++      },
++      onStatus(status, detail) {
++        mode = status;
++        if (status !== 'online') el('net').textContent = detail;
++        if (status !== 'online') el('players').replaceChildren();
++        rosterKey = '';
++      },
++    });
++  }
++
+   let yaw = world.spawn.yaw;
+   let pitch = 0.35;
+   let accumulator = 0;
+@@ -41,16 +132,33 @@ function start() {
+     yaw -= look.x * 0.005 * settings.sensitivity;
+     pitch = Math.min(1.25, Math.max(0.02, pitch + look.y * 0.004 * settings.sensitivity));
+ 
+-    if (!isMenuOpen()) {
++    // While connecting, reconnecting or closed the player stands still rather than drifting from the server.
++    const simulate = !isMenuOpen() && (mode === 'solo' || mode === 'online');
++    if (simulate) {
+       // Cap catch-up so a background tab does not simulate a huge jump.
+       accumulator += Math.min(ms / 1000, 0.25);
+       while (accumulator >= FIXED_DT) {
+         const move = input.move();
++        const jump = input.takeJump();
+         const before = player;
+-        player = stepPlayer(player, { ...move, jump: input.takeJump(), cameraYaw: yaw }, world);
++        if (mode === 'online') {
++          const cameraYaw = wrapYaw(yaw);
++          const cmd = predictor.apply({ ...move, jump, cameraYaw });
++          unsent.push({ seq: cmd.seq, strafe: cmd.strafe, forward: cmd.forward, run: cmd.run, jump: cmd.jump, yaw: cameraYaw });
++          player = predictor.state;
++        } else {
++          player = stepPlayer(player, { ...move, jump, cameraYaw: yaw }, world);
++        }
+         stride += Math.hypot(player.x - before.x, player.z - before.z) * 2.6;
+         accumulator -= FIXED_DT;
+       }
++    } else {
++      accumulator = 0;
++    }
++
++    if (net && mode === 'online' && now - lastSend >= SEND_INTERVAL_MS) {
++      lastSend = now;
++      while (unsent.length > 0) net.send(unsent.splice(0, MAX_INPUTS_PER_MESSAGE));
+     }
+ 
+     const nearby = findInteractable(player.x, player.z, world.interactables);
+@@ -68,12 +176,24 @@ function start() {
+     const eye = cameraPosition(target, yaw, pitch, 6, world.blocks);
+     // Hide the avatar when the camera is pulled in so close that it would fill the view.
+     const close = Math.hypot(eye[0] - target[0], eye[1] - target[1], eye[2] - target[2]) < 1.6;
+-    renderer.render(
+-      eye, target, close ? staticBoxes : staticBoxes.concat(avatarBoxes(player, stride)),
+-      settings.renderScale, !settings.reducedEffects,
+-    );
+-    // Read-only snapshot for automated browser checks.
++    const boxes = close ? staticBoxes.slice() : staticBoxes.concat(avatarBoxes(player, stride));
++    const shown: string[] = [];
++    for (const [id, remote] of remotes) {
++      const sample = sampleTrack(remote.samples, performance.now() - INTERPOLATION_MS);
++      if (!sample) continue;
++      remote.stride += Math.hypot(sample.x - remote.lastX, sample.z - remote.lastZ) * 2.6;
++      remote.lastX = sample.x;
++      remote.lastZ = sample.z;
++      const state: PlayerState = { x: sample.x, y: sample.y, z: sample.z, vy: 0, facing: sample.facing, grounded: true };
++      boxes.push(...avatarBoxes(state, remote.stride, remoteShirt(id)));
++      const latest = remote.samples[remote.samples.length - 1]!;
++      shown.push(`${id}:${latest.x.toFixed(2)},${latest.z.toFixed(2)}`);
++    }
++    renderer.render(eye, target, boxes, settings.renderScale, !settings.reducedEffects);
++    // Read-only snapshots for automated browser checks.
+     canvas.dataset.player = [player.x, player.y, player.z].map((v) => v.toFixed(2)).join(',');
++    canvas.dataset.net = mode;
++    canvas.dataset.remotes = shown.join(';');
+     requestAnimationFrame(frame);
+   };
+   requestAnimationFrame(frame);
+diff --git a/apps/web/src/menu.ts b/apps/web/src/menu.ts
+index 8fa6bbd..88cb58c 100644
+--- a/apps/web/src/menu.ts
++++ b/apps/web/src/menu.ts
+@@ -9,6 +9,7 @@ export function createMenu(settings: Settings, onOpen: () => void) {
+   const sensitivity = el<HTMLInputElement>('sensitivity');
+   const quality = el<HTMLSelectElement>('quality');
+   const reduced = el<HTMLInputElement>('reduced');
++  const name = el<HTMLInputElement>('name');
+   const list = el('bindings');
+   let waiting: Action | null = null;
+ 
+@@ -16,6 +17,7 @@ export function createMenu(settings: Settings, onOpen: () => void) {
+     sensitivity.value = String(settings.sensitivity);
+     quality.value = String(settings.renderScale);
+     reduced.checked = settings.reducedEffects;
++    name.value = settings.name;
+     list.replaceChildren(
+       ...ACTIONS.map((action) => {
+         const button = document.createElement('button');
+@@ -57,6 +59,10 @@ export function createMenu(settings: Settings, onOpen: () => void) {
+     settings.reducedEffects = reduced.checked;
+     saveSettings(settings);
+   };
++  name.oninput = () => {
++    settings.name = name.value.slice(0, 16);
++    saveSettings(settings);
++  };
+   el('reset').onclick = () => {
+     Object.assign(settings, defaults());
+     saveSettings(settings);
+diff --git a/apps/web/src/net.ts b/apps/web/src/net.ts
+new file mode 100644
+index 0000000..fb2f7e2
+--- /dev/null
++++ b/apps/web/src/net.ts
+@@ -0,0 +1,119 @@
++/** Browser WebSocket client: join, resume after drops, and stop retrying when it is pointless. */
++import {
++  PROTOCOL_VERSION, TOKEN_PATTERN, parseServerMessage, type ErrorCode, type InputCmd, type SnapMessage, type WelcomeMessage,
++} from '../../../packages/shared/src/protocol.ts';
++
++export type NetStatus = 'connecting' | 'online' | 'reconnecting' | 'solo' | 'closed';
++
++export interface NetHandlers {
++  onWelcome(message: WelcomeMessage): void;
++  onSnapshot(message: SnapMessage): void;
++  onStatus(status: NetStatus, detail: string): void;
++}
++
++export interface Net {
++  send(inputs: InputCmd[]): void;
++  close(): void;
++}
++
++const SESSION_KEY = 'genz.session.v1';
++const RETRY_DELAYS_MS = [300, 1000, 2000, 4000, 8000];
++const ATTEMPT_TIMEOUT_MS = 4000;
++/** Without ever connecting, give up after this many attempts and play alone. */
++const SOLO_AFTER_ATTEMPTS = 3;
++/** Errors after which reconnecting would not help. */
++const FATAL: ReadonlySet<ErrorCode> = new Set(['room_full', 'too_many_rooms', 'bad_version', 'kicked', 'replaced']);
++
++function loadToken(room: string): string | null {
++  try {
++    const saved: unknown = JSON.parse(sessionStorage.getItem(SESSION_KEY) ?? 'null');
++    if (typeof saved === 'object' && saved !== null) {
++      const { room: savedRoom, token } = saved as Record<string, unknown>;
++      if (savedRoom === room && typeof token === 'string' && TOKEN_PATTERN.test(token)) return token;
++    }
++  } catch {
++    // Storage unavailable: join as a new player.
++  }
++  return null;
++}
++
++function saveToken(room: string, token: string): void {
++  try {
++    sessionStorage.setItem(SESSION_KEY, JSON.stringify({ room, token }));
++  } catch {
++    // Resuming after a reload will not work; everything else does.
++  }
++}
++
++export function createNet(url: string, room: string, name: string | null, handlers: NetHandlers): Net {
++  let socket: WebSocket | null = null;
++  let attempts = 0;
++  let everConnected = false;
++  let fatal = false;
++  let stopped = false;
++  let retryTimer: ReturnType<typeof setTimeout> | undefined;
++
++  const retry = () => {
++    attempts++;
++    if (!everConnected && attempts >= SOLO_AFTER_ATTEMPTS) {
++      handlers.onStatus('solo', 'No game server found. Playing alone.');
++      return;
++    }
++    handlers.onStatus('reconnecting', `Reconnecting (attempt ${attempts})…`);
++    const delay = RETRY_DELAYS_MS[Math.min(attempts - 1, RETRY_DELAYS_MS.length - 1)]!;
++    retryTimer = setTimeout(connect, delay);
++  };
++
++  const connect = () => {
++    if (stopped) return;
++    handlers.onStatus(everConnected ? 'reconnecting' : 'connecting', everConnected ? 'Reconnecting…' : 'Connecting…');
++    let ws: WebSocket;
++    try {
++      ws = new WebSocket(url);
++    } catch {
++      retry();
++      return;
++    }
++    socket = ws;
++    const stuck = setTimeout(() => ws.close(), ATTEMPT_TIMEOUT_MS);
++    ws.onopen = () => {
++      clearTimeout(stuck);
++      ws.send(JSON.stringify({ t: 'hello', v: PROTOCOL_VERSION, room, name, token: loadToken(room) }));
++    };
++    ws.onmessage = (event) => {
++      if (typeof event.data !== 'string') return;
++      const parsed = parseServerMessage(event.data);
++      if (!parsed.ok) return;
++      const msg = parsed.value;
++      if (msg.t === 'welcome') {
++        everConnected = true;
++        attempts = 0;
++        saveToken(room, msg.token);
++        handlers.onWelcome(msg);
++        handlers.onStatus('online', msg.resumed ? 'Reconnected.' : 'Connected.');
++      } else if (msg.t === 'snap') {
++        handlers.onSnapshot(msg);
++      } else if (FATAL.has(msg.code)) {
++        fatal = true;
++        handlers.onStatus('closed', msg.message);
++      }
++    };
++    ws.onclose = () => {
++      clearTimeout(stuck);
++      if (socket === ws) socket = null;
++      if (!stopped && !fatal) retry();
++    };
++  };
++  connect();
++
++  return {
++    send(inputs) {
++      if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ t: 'input', inputs }));
++    },
++    close() {
++      stopped = true;
++      clearTimeout(retryTimer);
++      socket?.close();
++    },
++  };
++}
+diff --git a/apps/web/src/scene.ts b/apps/web/src/scene.ts
+index 4b44caa..950c36e 100644
+--- a/apps/web/src/scene.ts
++++ b/apps/web/src/scene.ts
+@@ -19,7 +19,12 @@ export function worldBoxes(world: World): DrawBox[] {
+ }
+ 
+ /** Placeholder avatar made of boxes. Its front is -Z. */
+-export function avatarBoxes(p: PlayerState, stride: number): DrawBox[] {
++const REMOTE_SHIRTS: Vec3[] = [
++  [0.15, 0.45, 0.85], [0.2, 0.65, 0.35], [0.7, 0.2, 0.6], [0.85, 0.75, 0.15], [0.35, 0.8, 0.85], [0.6, 0.6, 0.65],
++];
++export const remoteShirt = (id: number): Vec3 => REMOTE_SHIRTS[id % REMOTE_SHIRTS.length]!;
++
++export function avatarBoxes(p: PlayerState, stride: number, shirt: Vec3 = [0.9, 0.35, 0.12]): DrawBox[] {
+   const sin = Math.sin(p.facing);
+   const cos = Math.cos(p.facing);
+   const part = (x: number, y: number, z: number, size: Vec3, color: Vec3): DrawBox => ({
+@@ -27,7 +32,6 @@ export function avatarBoxes(p: PlayerState, stride: number): DrawBox[] {
+   });
+   const swing = Math.sin(stride) * 0.18;
+   const skin: Vec3 = [0.42, 0.27, 0.18];
+-  const shirt: Vec3 = [0.9, 0.35, 0.12];
+   const trousers: Vec3 = [0.12, 0.16, 0.3];
+   return [
+     part(-0.16, 0, swing, [0.24, 0.8, 0.26], trousers),
+diff --git a/apps/web/src/settings.ts b/apps/web/src/settings.ts
+index 7f1175a..fa2b0b9 100644
+--- a/apps/web/src/settings.ts
++++ b/apps/web/src/settings.ts
+@@ -6,6 +6,8 @@ export interface Settings {
+   sensitivity: number;
+   renderScale: number;
+   reducedEffects: boolean;
++  /** Shown to other players. The server sanitises it again. */
++  name: string;
+   bindings: Record<Action, string>;
+ }
+ 
+@@ -15,6 +17,7 @@ export const defaults = (): Settings => ({
+   sensitivity: 1,
+   renderScale: 1,
+   reducedEffects: false,
++  name: '',
+   bindings: {
+     forward: 'KeyW', back: 'KeyS', left: 'KeyA', right: 'KeyD',
+     run: 'ShiftLeft', jump: 'Space', interact: 'KeyE',
+@@ -35,6 +38,7 @@ export function loadSettings(): Settings {
+     base.sensitivity = within(saved.sensitivity, 0.3, 2.5, base.sensitivity);
+     base.renderScale = within(saved.renderScale, 0.5, 1, base.renderScale);
+     base.reducedEffects = saved.reducedEffects === true;
++    if (typeof saved.name === 'string') base.name = saved.name.slice(0, 16);
+   } catch {
+     // Storage unavailable or corrupt: use defaults.
+   }
+diff --git a/apps/web/src/style.css b/apps/web/src/style.css
+index 6e1db8d..274c1e9 100644
+--- a/apps/web/src/style.css
++++ b/apps/web/src/style.css
+@@ -10,6 +10,12 @@ button, select { font: inherit; color: var(--text); background: var(--panel); bo
+ #prompt, #message, #error { position: fixed; left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100% - 32px); background: var(--panel); padding: 10px 14px; border-radius: 8px; }
+ #prompt { top: 96px; border: 1px solid var(--accent); }
+ #message, #error { top: 150px; }
++#net, #players { position: fixed; left: 16px; background: var(--panel); border-radius: 8px; pointer-events: none; }
++#net { top: 84px; padding: 4px 10px; }
++#net:empty { display: none; }
++#players { top: 118px; margin: 0; padding: 6px 10px 6px 26px; max-width: 40vw; }
++#players:empty { display: none; }
++#players li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+ #touch { display: none; }
+ #stick { position: fixed; left: 20px; bottom: 24px; width: 120px; height: 120px; border-radius: 50%; background: var(--panel); touch-action: none; }
+ #knob { position: absolute; inset: 35px; border-radius: 50%; background: var(--accent); pointer-events: none; }
+diff --git a/docs/architecture/0005-multiplayer-protocol.md b/docs/architecture/0005-multiplayer-protocol.md
+new file mode 100644
+index 0000000..f5a6ead
+--- /dev/null
++++ b/docs/architecture/0005-multiplayer-protocol.md
+@@ -0,0 +1,31 @@
++# ADR 0005: Authoritative multiplayer over plain WebSockets
++
++Status: accepted for the M2 spike. Date: 2026-11-29.
++
++**Context.** The brief suggests Colyseus or an equivalent authoritative WebSocket design. Package installs were
++unavailable, but `ws` was present. The protocol and room logic are the valuable part and are independent of the library.
++
++**Decision.** Node + `ws`, JSON messages validated by `packages/shared/src/protocol.ts` on both ends.
++Room logic (`apps/game-server/src/room.ts`) has no sockets or timers, so it is unit-testable and portable
++to Colyseus or another transport later.
++
++**How authority works**
++- Client sends numbered inputs (move axes, run, jump, camera yaw), never positions.
++- The server simulates each player with the same `game-core` movement code at real time: a per-player time budget
++  (capped at 0.1 s) means sending inputs faster than 60/s, or saving them up, does not make anyone faster.
++- The server broadcasts snapshots at 20 Hz including `ack` (last applied input). The client predicts locally,
++  replays unacknowledged inputs on top of the server state, and corrects only when off by more than 5 cm.
++  Other players are rendered 100 ms in the past, interpolated.
++- Limits: 4 KB messages, 20 inputs per message, 30 queued inputs, token bucket of 60 messages (+40/s), 10 violations
++  then disconnect, 5 s to say hello, per-room and total connection caps, binary frames refused, WebSocket Origin checked.
++- Sessions: an unguessable token (128 bits) lets a dropped player resume for 30 s (position kept, hidden and idle meanwhile).
++  A newer connection with the same token replaces the old one. Tokens are stored in `sessionStorage` and never logged.
++  **These are anonymous guest sessions, not accounts.** Real authentication is M3.
++
++**Known gaps (deliberate for the spike)**
++- No interest management: everyone in a room gets everyone. Fine for 16 players, not for 100.
++- Players do not collide with each other. Hard snap on correction (no smoothing).
++- Strikes reset on reconnect; no bans. Limits are per connection, not per IP.
++- No TLS, no CSP, no authentication. Do not expose the server publicly.
++- `ws` typings are a hand-written shim (`apps/game-server/src/ws.d.ts`). Replace with `@types/ws` once installable.
++- Load, latency and packet-loss behaviour are unmeasured. Tick rate and room size are untested choices, not results.
+diff --git a/docs/roadmap.md b/docs/roadmap.md
+index d60243b..4dcd6c5 100644
+--- a/docs/roadmap.md
++++ b/docs/roadmap.md
+@@ -4,7 +4,7 @@
+ |---|-----------|-----------|-----------|
+ | M0 | Foundation + single-player greybox | none | Built. Real-device testing still pending |
+ | M1 | Dependencies, lockfile, lint, CI, git. In progress: needs lockfile and first CI run | package access | Clean install and `check` pass in CI; Three.js decision recorded |
+-| M2 | Multiplayer spike: 2 clients, authoritative movement | M1 | Two browsers see each other; server rejects bad input; reconnect tested |
++| M2 | Multiplayer spike: 2 clients, authoritative movement. Built on branch m2-multiplayer; not yet merged or CI-verified | M1 | Two browsers see each other; server rejects bad input; reconnect tested |
+ | M3 | Auth, profile, persistence (completes Phase 1) | M2, auth + DB choice | Only authenticated players join; profile survives restart; migrations tested |
+ | M4 | Needs, XP, virtual ledger, inventory | M3, balance rules | Server-side rule, idempotency and abuse tests pass |
+ | M5 | Vehicles, jobs, inbox, leaderboards (completes Phase 2) | M4, wealth metric | Persistence, block/report and anti-cheat tests pass |
+diff --git a/package.json b/package.json
+index d275d00..12a07ab 100644
+--- a/package.json
++++ b/package.json
+@@ -7,12 +7,17 @@
+   },
+   "scripts": {
+     "lint": "eslint . --max-warnings=0",
+-    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.core.json",
++    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.core.json && tsc -p tsconfig.server.json",
+     "boundaries": "node scripts/check-boundaries.mjs",
+-    "test": "tsx --test packages/*/test/*.test.ts",
++    "test": "tsx --test packages/*/test/*.test.ts apps/*/test/*.test.ts",
+     "build": "node scripts/build.mjs",
+     "dev": "node scripts/build.mjs --serve",
+-    "check": "npm run lint && npm run typecheck && npm run boundaries && npm test && npm run build"
++    "check": "npm run lint && npm run typecheck && npm run boundaries && npm test && npm run build",
++    "server": "tsx apps/game-server/src/main.ts",
++    "play": "npm run build && npm run server"
++  },
++  "dependencies": {
++    "ws": "8.21.3"
+   },
+   "devDependencies": {
+     "@types/node": "26.6.3",
+diff --git a/packages/game-core/src/interpolation.ts b/packages/game-core/src/interpolation.ts
+new file mode 100644
+index 0000000..0255f98
+--- /dev/null
++++ b/packages/game-core/src/interpolation.ts
+@@ -0,0 +1,34 @@
++/** Smooth rendering of other players from timestamped snapshots. No extrapolation. */
++export interface TrackSample {
++  t: number;
++  x: number;
++  y: number;
++  z: number;
++  facing: number;
++}
++
++const lerp = (a: number, b: number, k: number) => a + (b - a) * k;
++
++function lerpAngle(a: number, b: number, k: number): number {
++  const turn = 2 * Math.PI;
++  const delta = ((((b - a + Math.PI) % turn) + turn) % turn) - Math.PI;
++  return a + delta * k;
++}
++
++/** Samples must be sorted by time. Before the first or after the last sample, that sample is held. */
++export function sampleTrack(samples: readonly TrackSample[], t: number): TrackSample | null {
++  const first = samples[0];
++  const last = samples[samples.length - 1];
++  if (!first || !last) return null;
++  if (t <= first.t) return first;
++  if (t >= last.t) return last;
++  for (let i = 1; i < samples.length; i++) {
++    const b = samples[i]!;
++    if (b.t < t) continue;
++    const a = samples[i - 1]!;
++    const span = b.t - a.t;
++    const k = span > 0 ? (t - a.t) / span : 1;
++    return { t, x: lerp(a.x, b.x, k), y: lerp(a.y, b.y, k), z: lerp(a.z, b.z, k), facing: lerpAngle(a.facing, b.facing, k) };
++  }
++  return last;
++}
+diff --git a/packages/game-core/src/prediction.ts b/packages/game-core/src/prediction.ts
+new file mode 100644
+index 0000000..10f1e76
+--- /dev/null
++++ b/packages/game-core/src/prediction.ts
+@@ -0,0 +1,57 @@
++/** Client-side prediction with server reconciliation. Pure logic, no DOM or sockets. */
++import type { World } from '../../shared/src/world.ts';
++import { stepPlayer, type MoveInput, type PlayerState } from './movement.ts';
++
++export interface PendingInput extends MoveInput {
++  seq: number;
++}
++
++const MAX_PENDING = 600;
++
++export class Predictor {
++  state: PlayerState;
++  private seq = 0;
++  private pending: PendingInput[] = [];
++
++  constructor(
++    private readonly world: World,
++    initial: PlayerState,
++  ) {
++    this.state = initial;
++  }
++
++  get pendingCount(): number {
++    return this.pending.length;
++  }
++
++  /** Take the server's state as truth and restart input numbering. */
++  reset(state: PlayerState): void {
++    this.state = state;
++    this.seq = 0;
++    this.pending = [];
++  }
++
++  /** Predict one fixed step locally and remember it until the server acknowledges it. */
++  apply(input: MoveInput): PendingInput {
++    const cmd: PendingInput = { ...input, seq: ++this.seq };
++    this.pending.push(cmd);
++    if (this.pending.length > MAX_PENDING) this.pending.shift();
++    this.state = stepPlayer(this.state, cmd, this.world);
++    return cmd;
++  }
++
++  /**
++   * Drop acknowledged inputs, replay the rest on top of the server state, and adopt the result
++   * only when it differs from the current prediction by more than `tolerance` metres.
++   * Returns true when the prediction was corrected.
++   */
++  reconcile(server: PlayerState, ack: number, tolerance = 0.05): boolean {
++    this.pending = this.pending.filter((c) => c.seq > ack);
++    let replay = server;
++    for (const cmd of this.pending) replay = stepPlayer(replay, cmd, this.world);
++    const error = Math.hypot(replay.x - this.state.x, replay.y - this.state.y, replay.z - this.state.z);
++    if (error <= tolerance) return false;
++    this.state = replay;
++    return true;
++  }
++}
+diff --git a/packages/game-core/test/net.test.ts b/packages/game-core/test/net.test.ts
+new file mode 100644
+index 0000000..681e5e7
+--- /dev/null
++++ b/packages/game-core/test/net.test.ts
+@@ -0,0 +1,69 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { parseWorld } from '../../shared/src/world.ts';
++import { spawnPlayer, stepPlayer } from '../src/movement.ts';
++import { Predictor, type PendingInput } from '../src/prediction.ts';
++import { sampleTrack, type TrackSample } from '../src/interpolation.ts';
++import fixture from '../../../apps/web/content/world.dev.json' with { type: 'json' };
++
++const world = parseWorld(fixture);
++const move = (i: number) => ({ strafe: 0, forward: 1, run: true, jump: i === 30, cameraYaw: 0.3 });
++
++function predictorWith(count: number) {
++  const p = new Predictor(world, spawnPlayer(world));
++  const sent: PendingInput[] = [];
++  for (let i = 0; i < count; i++) sent.push(p.apply(move(i)));
++  return { p, sent };
++}
++function serverAfter(sent: PendingInput[], n: number) {
++  let s = spawnPlayer(world);
++  for (const c of sent.slice(0, n)) s = stepPlayer(s, c, world);
++  return s;
++}
++
++test('no correction when the server agrees; acknowledged inputs are dropped', () => {
++  const { p, sent } = predictorWith(120);
++  const before = p.state;
++  assert.equal(p.reconcile(serverAfter(sent, 80), 80), false);
++  assert.deepEqual(p.state, before);
++  assert.equal(p.pendingCount, 40);
++});
++test('corrects to server state plus replay when the server disagrees', () => {
++  const { p, sent } = predictorWith(120);
++  const server = { ...serverAfter(sent, 80), x: 5 };
++  let expected = server;
++  for (const c of sent.slice(80)) expected = stepPlayer(expected, c, world);
++  assert.equal(p.reconcile(server, 80), true);
++  assert.deepEqual(p.state, expected);
++});
++test('small differences are tolerated', () => {
++  const { p, sent } = predictorWith(60);
++  const server = serverAfter(sent, 40);
++  assert.equal(p.reconcile({ ...server, x: server.x + 0.001 }, 40), false);
++});
++test('reset restarts numbering and clears pending inputs', () => {
++  const { p } = predictorWith(10);
++  p.reset(spawnPlayer(world));
++  assert.equal(p.pendingCount, 0);
++  assert.equal(p.apply(move(0)).seq, 1);
++});
++test('pending inputs are capped when the server never answers', () => {
++  const { p } = predictorWith(2000);
++  assert.ok(p.pendingCount <= 600);
++});
++
++const track: TrackSample[] = [
++  { t: 0, x: 0, y: 0, z: 0, facing: 0 },
++  { t: 100, x: 10, y: 2, z: -10, facing: Math.PI / 2 },
++];
++test('interpolates between samples and holds at the ends', () => {
++  const mid = sampleTrack(track, 50)!;
++  assert.deepEqual([mid.x, mid.y, mid.z], [5, 1, -5]);
++  assert.equal(sampleTrack(track, -50)!.x, 0);
++  assert.equal(sampleTrack(track, 500)!.x, 10);
++  assert.equal(sampleTrack([], 5), null);
++});
++test('facing turns the short way round', () => {
++  const wrap = sampleTrack([{ t: 0, x: 0, y: 0, z: 0, facing: 3 }, { t: 1, x: 0, y: 0, z: 0, facing: -3 }], 0.5)!;
++  assert.ok(Math.abs(Math.abs(wrap.facing) - Math.PI) < 0.2, `facing ${wrap.facing}`);
++});
+diff --git a/packages/shared/src/protocol.ts b/packages/shared/src/protocol.ts
+new file mode 100644
+index 0000000..6f42b3e
+--- /dev/null
++++ b/packages/shared/src/protocol.ts
+@@ -0,0 +1,196 @@
++/** Wire protocol between browser and game server. Every received message is untrusted and validated. */
++export const PROTOCOL_VERSION = 1;
++export const DEFAULT_ROOM = 'main';
++export const LIMITS = {
++  maxMessageBytes: 4096,
++  maxInputsPerMessage: 20,
++  maxNameLength: 16,
++  maxPlayersInSnapshot: 256,
++} as const;
++export const ROOM_ID_PATTERN = /^[a-z0-9-]{1,24}$/;
++export const TOKEN_PATTERN = /^[0-9a-f]{32}$/;
++
++export interface InputCmd {
++  /** Starts at 1 for every connection and must strictly increase. */
++  seq: number;
++  strafe: number;
++  forward: number;
++  run: boolean;
++  jump: boolean;
++  yaw: number;
++}
++
++export interface SnapPlayer {
++  id: number;
++  name: string;
++  x: number;
++  y: number;
++  z: number;
++  vy: number;
++  facing: number;
++  grounded: boolean;
++}
++
++export type ClientMessage =
++  | { t: 'hello'; v: number; room: string; name: string | null; token: string | null }
++  | { t: 'input'; inputs: InputCmd[] };
++
++export const ERROR_CODES = [
++  'bad_message', 'bad_version', 'rate_limited', 'room_full', 'too_many_rooms',
++  'not_joined', 'kicked', 'replaced', 'timeout',
++] as const;
++export type ErrorCode = (typeof ERROR_CODES)[number];
++
++export interface WelcomeMessage {
++  t: 'welcome';
++  v: number;
++  id: number;
++  token: string;
++  room: string;
++  resumed: boolean;
++  tickHz: number;
++  snapshotHz: number;
++  you: SnapPlayer;
++  players: SnapPlayer[];
++}
++export interface SnapMessage {
++  t: 'snap';
++  tick: number;
++  /** Highest input seq the server has applied for the receiving player. */
++  ack: number;
++  players: SnapPlayer[];
++}
++export interface ErrorMessage {
++  t: 'error';
++  code: ErrorCode;
++  message: string;
++}
++export type ServerMessage = WelcomeMessage | SnapMessage | ErrorMessage;
++
++export type Parsed<T> = { ok: true; value: T } | { ok: false; reason: string };
++
++type Obj = Record<string, unknown>;
++class Bad extends Error {}
++const bad = (reason: string): never => {
++  throw new Bad(reason);
++};
++const obj = (v: unknown, path: string): Obj =>
++  typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Obj) : bad(`${path} must be an object`);
++const num = (v: unknown, path: string): number =>
++  typeof v === 'number' && Number.isFinite(v) ? v : bad(`${path} must be a finite number`);
++const ranged = (v: unknown, path: string, lo: number, hi: number): number => {
++  const n = num(v, path);
++  return n >= lo && n <= hi ? n : bad(`${path} must be between ${lo} and ${hi}`);
++};
++const int = (v: unknown, path: string, lo: number, hi: number): number => {
++  const n = ranged(v, path, lo, hi);
++  return Number.isInteger(n) ? n : bad(`${path} must be an integer`);
++};
++const bool = (v: unknown, path: string): boolean => (typeof v === 'boolean' ? v : bad(`${path} must be a boolean`));
++const text = (v: unknown, path: string, max: number): string =>
++  typeof v === 'string' && v.length <= max ? v : bad(`${path} must be text of at most ${max} characters`);
++const matching = (v: unknown, path: string, pattern: RegExp): string =>
++  typeof v === 'string' && pattern.test(v) ? v : bad(`${path} has an invalid format`);
++const array = (v: unknown, path: string, max: number): unknown[] =>
++  Array.isArray(v) && v.length <= max ? v : bad(`${path} must be an array of at most ${max} items`);
++
++function run<T>(fn: () => T): Parsed<T> {
++  try {
++    return { ok: true, value: fn() };
++  } catch (error) {
++    if (error instanceof Bad) return { ok: false, reason: error.message };
++    throw error;
++  }
++}
++
++function json(raw: string): unknown {
++  try {
++    return JSON.parse(raw);
++  } catch {
++    return bad('message is not valid JSON');
++  }
++}
++
++function inputCmd(raw: unknown, path: string): InputCmd {
++  const i = obj(raw, path);
++  return {
++    seq: int(i.seq, `${path}.seq`, 1, 2_147_483_647),
++    strafe: ranged(i.strafe, `${path}.strafe`, -1, 1),
++    forward: ranged(i.forward, `${path}.forward`, -1, 1),
++    run: bool(i.run, `${path}.run`),
++    jump: bool(i.jump, `${path}.jump`),
++    yaw: ranged(i.yaw, `${path}.yaw`, -1000, 1000),
++  };
++}
++
++export function parseClientMessage(raw: string): Parsed<ClientMessage> {
++  return run((): ClientMessage => {
++    const m = obj(json(raw), 'message');
++    if (m.t === 'hello') {
++      return {
++        t: 'hello',
++        v: int(m.v, 'v', 0, 1_000_000),
++        room: m.room === undefined || m.room === null ? DEFAULT_ROOM : matching(m.room, 'room', ROOM_ID_PATTERN),
++        name: m.name === undefined || m.name === null ? null : text(m.name, 'name', 64),
++        token: m.token === undefined || m.token === null ? null : matching(m.token, 'token', TOKEN_PATTERN),
++      };
++    }
++    if (m.t === 'input') {
++      const inputs = array(m.inputs, 'inputs', LIMITS.maxInputsPerMessage).map((x, i) => inputCmd(x, `inputs[${i}]`));
++      return inputs.length > 0 ? { t: 'input', inputs } : bad('inputs must not be empty');
++    }
++    return bad('unknown message type');
++  });
++}
++
++function snapPlayer(raw: unknown, path: string): SnapPlayer {
++  const p = obj(raw, path);
++  return {
++    id: int(p.id, `${path}.id`, 1, 2_147_483_647),
++    name: text(p.name, `${path}.name`, 32),
++    x: num(p.x, `${path}.x`),
++    y: num(p.y, `${path}.y`),
++    z: num(p.z, `${path}.z`),
++    vy: num(p.vy, `${path}.vy`),
++    facing: num(p.facing, `${path}.facing`),
++    grounded: bool(p.grounded, `${path}.grounded`),
++  };
++}
++
++const snapPlayers = (raw: unknown, path: string) =>
++  array(raw, path, LIMITS.maxPlayersInSnapshot).map((p, i) => snapPlayer(p, `${path}[${i}]`));
++
++/** The client validates the server too, so a broken or hostile server cannot feed it garbage. */
++export function parseServerMessage(raw: string): Parsed<ServerMessage> {
++  return run((): ServerMessage => {
++    const m = obj(json(raw), 'message');
++    if (m.t === 'welcome') {
++      return {
++        t: 'welcome',
++        v: int(m.v, 'v', 0, 1_000_000),
++        id: int(m.id, 'id', 1, 2_147_483_647),
++        token: matching(m.token, 'token', TOKEN_PATTERN),
++        room: matching(m.room, 'room', ROOM_ID_PATTERN),
++        resumed: bool(m.resumed, 'resumed'),
++        tickHz: ranged(m.tickHz, 'tickHz', 1, 240),
++        snapshotHz: ranged(m.snapshotHz, 'snapshotHz', 1, 240),
++        you: snapPlayer(m.you, 'you'),
++        players: snapPlayers(m.players, 'players'),
++      };
++    }
++    if (m.t === 'snap') {
++      return {
++        t: 'snap',
++        tick: int(m.tick, 'tick', 0, Number.MAX_SAFE_INTEGER),
++        ack: int(m.ack, 'ack', 0, 2_147_483_647),
++        players: snapPlayers(m.players, 'players'),
++      };
++    }
++    if (m.t === 'error') {
++      const code = text(m.code, 'code', 32);
++      if (!(ERROR_CODES as readonly string[]).includes(code)) bad('unknown error code');
++      return { t: 'error', code: code as ErrorCode, message: text(m.message, 'message', 200) };
++    }
++    return bad('unknown message type');
++  });
++}
+diff --git a/packages/shared/test/protocol.test.ts b/packages/shared/test/protocol.test.ts
+new file mode 100644
+index 0000000..779c727
+--- /dev/null
++++ b/packages/shared/test/protocol.test.ts
+@@ -0,0 +1,51 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { LIMITS, parseClientMessage, parseServerMessage } from '../src/protocol.ts';
++
++const input = (seq: number, over: Record<string, unknown> = {}) => ({
++  seq, strafe: 0, forward: 1, run: false, jump: false, yaw: 0, ...over,
++});
++const send = (inputs: unknown[]) => parseClientMessage(JSON.stringify({ t: 'input', inputs }));
++const player = { id: 1, name: 'A', x: 0, y: 0, z: 0, vy: 0, facing: 0, grounded: true };
++
++test('accepts a valid hello and applies defaults', () => {
++  const r = parseClientMessage('{"t":"hello","v":1}');
++  assert.deepEqual(r, { ok: true, value: { t: 'hello', v: 1, room: 'main', name: null, token: null } });
++});
++test('rejects bad hello fields', () => {
++  for (const hello of [
++    { t: 'hello', v: 1.5 },
++    { t: 'hello', v: 1, room: 'Bad Room!' },
++    { t: 'hello', v: 1, token: 'short' },
++    { t: 'hello', v: 1, name: 'x'.repeat(65) },
++    { t: 'hello', v: 1, name: 5 },
++  ]) assert.equal(parseClientMessage(JSON.stringify(hello)).ok, false, JSON.stringify(hello));
++});
++test('rejects garbage, unknown types and non-objects', () => {
++  for (const raw of ['', 'nope', '[]', 'null', '5', '{"t":"teleport"}', '{}']) {
++    assert.equal(parseClientMessage(raw).ok, false, raw);
++  }
++});
++test('accepts valid inputs', () => {
++  assert.equal(send([input(1), input(2, { run: true, jump: true, yaw: -3.1 })]).ok, true);
++});
++test('rejects out-of-range, non-finite and wrongly typed inputs', () => {
++  for (const bad of [
++    input(1, { forward: 1.01 }), input(1, { strafe: -2 }), input(1, { yaw: 1001 }),
++    input(0), input(1.5), input(1, { run: 1 }), input(1, { jump: 'yes' }), input(1, { forward: null }),
++  ]) assert.equal(send([bad]).ok, false, JSON.stringify(bad));
++  assert.equal(parseClientMessage('{"t":"input","inputs":[{"seq":1,"strafe":1e999,"forward":0,"run":false,"jump":false,"yaw":0}]}').ok, false);
++});
++test('rejects empty and oversized input batches', () => {
++  assert.equal(send([]).ok, false);
++  const many = Array.from({ length: LIMITS.maxInputsPerMessage + 1 }, (_, i) => input(i + 1));
++  assert.equal(send(many).ok, false);
++  assert.equal(send(many.slice(0, LIMITS.maxInputsPerMessage)).ok, true);
++});
++test('server messages are validated too', () => {
++  assert.equal(parseServerMessage(JSON.stringify({ t: 'snap', tick: 3, ack: 2, players: [player] })).ok, true);
++  assert.equal(parseServerMessage(JSON.stringify({ t: 'snap', tick: 3, ack: 2, players: [{ ...player, x: 'far' }] })).ok, false);
++  assert.equal(parseServerMessage(JSON.stringify({ t: 'error', code: 'room_full', message: 'Full' })).ok, true);
++  assert.equal(parseServerMessage(JSON.stringify({ t: 'error', code: 'made_up', message: 'x' })).ok, false);
++  assert.equal(parseServerMessage('{"t":"welcome"}').ok, false);
++});
+diff --git a/scripts/check-boundaries.mjs b/scripts/check-boundaries.mjs
+index 4fdf441..24d6f89 100644
+--- a/scripts/check-boundaries.mjs
++++ b/scripts/check-boundaries.mjs
+@@ -1,12 +1,23 @@
+-// Fails if a shared package imports anything outside the shared packages.
++// Fails when code imports something its layer must not depend on.
+ import { readdirSync, readFileSync, statSync } from 'node:fs';
+ import { dirname, join, relative, resolve, sep } from 'node:path';
+ import { fileURLToPath } from 'node:url';
+ import ts from 'typescript';
+ 
+ const root = fileURLToPath(new URL('..', import.meta.url));
+-// package -> packages it may import from
+-const allowed = { shared: ['shared'], 'game-core': ['game-core', 'shared'] };
++const none = () => false;
++const rules = [
++  { dir: 'packages/shared/src', relative: ['packages/shared/src'], bare: none },
++  { dir: 'packages/game-core/src', relative: ['packages/game-core/src', 'packages/shared/src'], bare: none },
++  // The browser client must not reach into the server, and may not use Node built-ins or packages.
++  { dir: 'apps/web/src', relative: ['apps/web', 'packages/shared/src', 'packages/game-core/src'], bare: none },
++  // The server must not reach into the browser client, except for the dev world data file.
++  {
++    dir: 'apps/game-server/src',
++    relative: ['apps/game-server', 'packages/shared/src', 'packages/game-core/src', 'apps/web/content'],
++    bare: (name) => name === 'ws' || name.startsWith('node:'),
++  },
++];
+ 
+ const walk = (dir) =>
+   readdirSync(dir).flatMap((name) => {
+@@ -16,16 +27,19 @@ const walk = (dir) =>
+ 
+ const problems = [];
+ let checked = 0;
+-for (const [name, targets] of Object.entries(allowed)) {
+-  for (const file of walk(join(root, 'packages', name, 'src'))) {
++for (const rule of rules) {
++  for (const file of walk(join(root, rule.dir))) {
+     checked++;
+     const { importedFiles } = ts.preProcessFile(readFileSync(file, 'utf8'), true, true);
+     for (const { fileName } of importedFiles) {
++      if (!fileName.startsWith('.')) {
++        if (!rule.bare(fileName)) problems.push(`${relative(root, file)} must not import "${fileName}"`);
++        continue;
++      }
+       const target = resolve(dirname(file), fileName);
+-      const ok =
+-        fileName.startsWith('.') &&
+-        targets.some((t) => target.startsWith(join(root, 'packages', t, 'src') + sep));
+-      if (!ok) problems.push(`${relative(root, file)} must not import "${fileName}"`);
++      if (!rule.relative.some((allowed) => target.startsWith(join(root, allowed) + sep))) {
++        problems.push(`${relative(root, file)} must not import "${fileName}"`);
++      }
+     }
+   }
+ }
+diff --git a/tsconfig.json b/tsconfig.json
+index 46325d1..ecf0ab0 100644
+--- a/tsconfig.json
++++ b/tsconfig.json
+@@ -13,5 +13,5 @@
+     "resolveJsonModule": true,
+     "allowImportingTsExtensions": true
+   },
+-  "include": ["apps/*/src", "packages/*/src", "packages/*/test"]
++  "include": ["apps/*/src", "apps/*/test", "packages/*/src", "packages/*/test"]
+ }
+diff --git a/tsconfig.server.json b/tsconfig.server.json
+new file mode 100644
+index 0000000..c4f7804
+--- /dev/null
++++ b/tsconfig.server.json
+@@ -0,0 +1,6 @@
++{
++  "//": "The game server and shared packages must compile without browser (DOM) globals.",
++  "extends": "./tsconfig.json",
++  "compilerOptions": { "lib": ["ES2022"], "types": ["node"] },
++  "include": ["apps/game-server", "packages/*/src", "packages/*/test"]
++}

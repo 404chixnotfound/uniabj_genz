@@ -1,0 +1,6 @@
+{
+  "//": "The game server and shared packages must compile without browser (DOM) globals.",
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "lib": ["ES2022"], "types": ["node"] },
+  "include": ["apps/game-server", "packages/*/src", "packages/*/test"]
+}
