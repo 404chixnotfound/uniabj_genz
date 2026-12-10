@@ -9,16 +9,20 @@ const send = (inputs: unknown[]) => parseClientMessage(JSON.stringify({ t: 'inpu
 const player = { id: 1, name: 'A', x: 0, y: 0, z: 0, vy: 0, facing: 0, grounded: true };
 
 test('accepts a valid hello and applies defaults', () => {
-  const r = parseClientMessage('{"t":"hello","v":1}');
-  assert.deepEqual(r, { ok: true, value: { t: 'hello', v: 1, room: 'main', name: null, token: null } });
+  const r = parseClientMessage('{"t":"hello","v":2,"session":"v1.abc.123.sig"}');
+  assert.deepEqual(r, { ok: true, value: { t: 'hello', v: 2, room: 'main', name: null, session: 'v1.abc.123.sig' } });
 });
 test('rejects bad hello fields', () => {
   for (const hello of [
-    { t: 'hello', v: 1.5 },
-    { t: 'hello', v: 1, room: 'Bad Room!' },
-    { t: 'hello', v: 1, token: 'short' },
-    { t: 'hello', v: 1, name: 'x'.repeat(65) },
-    { t: 'hello', v: 1, name: 5 },
+    { t: 'hello', v: 1.5, session: 's' },
+    { t: 'hello', v: 2 },
+    { t: 'hello', v: 2, session: '' },
+    { t: 'hello', v: 2, session: 'has space' },
+    { t: 'hello', v: 2, session: 's'.repeat(201) },
+    { t: 'hello', v: 2, session: 5 },
+    { t: 'hello', v: 2, session: 's', room: 'Bad Room!' },
+    { t: 'hello', v: 2, session: 's', name: 'x'.repeat(65) },
+    { t: 'hello', v: 2, session: 's', name: 5 },
   ]) assert.equal(parseClientMessage(JSON.stringify(hello)).ok, false, JSON.stringify(hello));
 });
 test('rejects garbage, unknown types and non-objects', () => {

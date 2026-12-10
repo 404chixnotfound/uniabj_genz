@@ -1,8 +1,7 @@
 /** Authoritative room logic. No sockets or timers in here: time is passed in, so it is fully testable. */
-import { randomBytes } from 'node:crypto';
 import type { World } from '../../../packages/shared/src/world.ts';
 import { LIMITS, type InputCmd, type SnapPlayer } from '../../../packages/shared/src/protocol.ts';
-import { FIXED_DT, spawnPlayer, stepPlayer, type PlayerState } from '../../../packages/game-core/src/movement.ts';
+import { FIXED_DT, isPositionFree, spawnPlayer, stepPlayer, type PlayerState } from '../../../packages/game-core/src/movement.ts';
 
 /** Inputs waiting to be simulated per player. Extra inputs are dropped. */
 export const MAX_QUEUE = 30;
@@ -36,9 +35,16 @@ export function spawnState(world: World, slot: number): PlayerState {
 
 const round = (v: number) => Math.round(v * 1000) / 1000;
 
+export interface RestoreState {
+  x: number;
+  y: number;
+  z: number;
+  facing: number;
+}
+
 interface PlayerRecord {
   id: number;
-  token: string;
+  accountId: string;
   name: string;
   slot: number;
   state: PlayerState;
@@ -51,8 +57,10 @@ interface PlayerRecord {
 }
 
 export type JoinOutcome =
-  | { ok: true; id: number; token: string; resumed: boolean }
+  | { ok: true; id: number; resumed: boolean; restored: boolean }
   | { ok: false; code: 'room_full' };
+
+export type RemoveHook = (accountId: string, state: PlayerState) => void;
 
 export type InputOutcome = { ok: true; dropped: number } | { ok: false; reason: string };
 
@@ -60,63 +68,80 @@ export class Room {
   tick = 0;
   private nextId = 1;
   private readonly players = new Map<number, PlayerRecord>();
-  private readonly byToken = new Map<string, PlayerRecord>();
+  private readonly byAccount = new Map<string, PlayerRecord>();
 
   constructor(
     readonly id: string,
     private readonly world: World,
     private readonly maxPlayers: number,
     private readonly graceMs: number,
+    private readonly onRemove: RemoveHook = () => {},
   ) {}
 
   get size(): number {
     return this.players.size;
   }
 
-  join(rawName: string | null, token: string | null): JoinOutcome {
-    const existing = token === null ? undefined : this.byToken.get(token);
+  /**
+   * `name` is already resolved from the profile. A player who is still in the room (connection dropped
+   * or replaced) is resumed in place; otherwise `restore` is used if it is a valid spot, else a spawn slot.
+   */
+  join(accountId: string, name: string, restore: RestoreState | null): JoinOutcome {
+    const existing = this.byAccount.get(accountId);
     if (existing) {
-      // Resume: keep position and identity, restart input numbering.
       existing.connected = true;
       existing.detachedAt = null;
       existing.queue = [];
       existing.budget = 0;
       existing.lastSeq = 0;
       existing.ackSeq = 0;
-      const name = sanitizeName(rawName);
-      if (name) existing.name = name;
-      return { ok: true, id: existing.id, token: existing.token, resumed: true };
+      existing.name = name;
+      return { ok: true, id: existing.id, resumed: true, restored: false };
     }
     if (this.players.size >= this.maxPlayers) return { ok: false, code: 'room_full' };
     const used = new Set([...this.players.values()].map((p) => p.slot));
     let slot = 0;
     while (used.has(slot)) slot++;
+    const usable = restore !== null && isPositionFree(this.world, restore.x, restore.y, restore.z);
+    const state: PlayerState = usable
+      ? { x: restore.x, y: restore.y, z: restore.z, vy: 0, facing: restore.facing, grounded: restore.y <= 0 }
+      : spawnState(this.world, slot);
     const id = this.nextId++;
     const record: PlayerRecord = {
-      id,
-      token: randomBytes(16).toString('hex'),
-      name: sanitizeName(rawName) ?? `Guest-${id}`,
-      slot,
-      state: spawnState(this.world, slot),
-      queue: [],
-      budget: 0,
-      lastSeq: 0,
-      ackSeq: 0,
-      connected: true,
-      detachedAt: null,
+      id, accountId, name, slot, state, queue: [], budget: 0, lastSeq: 0, ackSeq: 0, connected: true, detachedAt: null,
     };
     this.players.set(id, record);
-    this.byToken.set(record.token, record);
-    return { ok: true, id, token: record.token, resumed: false };
+    this.byAccount.set(accountId, record);
+    return { ok: true, id, resumed: false, restored: usable };
   }
 
   /** The connection dropped. The player stays in place, invisible and idle, until the grace period ends. */
-  detach(id: number, nowMs: number): void {
+  detach(id: number, nowMs: number): { accountId: string; state: PlayerState } | null {
     const p = this.players.get(id);
-    if (!p) return;
+    if (!p) return null;
     p.connected = false;
     p.detachedAt = nowMs;
     p.queue = [];
+    return { accountId: p.accountId, state: p.state };
+  }
+
+  /** Remove a player immediately (for example, when the same account joins another room). */
+  removeAccount(accountId: string): boolean {
+    const p = this.byAccount.get(accountId);
+    if (!p) return false;
+    this.drop(p);
+    return true;
+  }
+
+  /** Everyone in the room, connected or not, for saving. */
+  entries(): { accountId: string; state: PlayerState }[] {
+    return [...this.players.values()].map((p) => ({ accountId: p.accountId, state: p.state }));
+  }
+
+  private drop(p: PlayerRecord): void {
+    this.players.delete(p.id);
+    this.byAccount.delete(p.accountId);
+    this.onRemove(p.accountId, p.state);
   }
 
   /** Remove players whose grace period has ended. */
@@ -124,8 +149,7 @@ export class Room {
     const removed: number[] = [];
     for (const p of this.players.values()) {
       if (!p.connected && p.detachedAt !== null && nowMs - p.detachedAt >= this.graceMs) {
-        this.players.delete(p.id);
-        this.byToken.delete(p.token);
+        this.drop(p);
         removed.push(p.id);
       }
     }
@@ -197,10 +221,12 @@ export interface ManagerOptions {
   maxRooms: number;
   maxPlayersPerRoom: number;
   graceMs: number;
+  /** Called whenever a player leaves a room for good, so their state can be saved. */
+  onRemove?: RemoveHook;
 }
 
 export type ManagerJoin =
-  | { ok: true; room: Room; id: number; token: string; resumed: boolean }
+  | { ok: true; room: Room; id: number; resumed: boolean; restored: boolean }
   | { ok: false; code: 'room_full' | 'too_many_rooms' };
 
 export class RoomManager {
@@ -225,14 +251,14 @@ export class RoomManager {
     return this.rooms.get(roomId);
   }
 
-  join(roomId: string, name: string | null, token: string | null): ManagerJoin {
+  join(roomId: string, accountId: string, name: string, restore: RestoreState | null): ManagerJoin {
     let room = this.rooms.get(roomId);
     if (!room) {
       if (this.rooms.size >= this.options.maxRooms) return { ok: false, code: 'too_many_rooms' };
-      room = new Room(roomId, this.world, this.options.maxPlayersPerRoom, this.options.graceMs);
+      room = new Room(roomId, this.world, this.options.maxPlayersPerRoom, this.options.graceMs, this.options.onRemove);
       this.rooms.set(roomId, room);
     }
-    const result = room.join(name, token);
+    const result = room.join(accountId, name, restore);
     if (!result.ok) {
       if (room.size === 0) this.rooms.delete(roomId);
       return result;
@@ -242,6 +268,10 @@ export class RoomManager {
 
   advance(dt: number): void {
     for (const room of this.rooms.values()) room.advance(dt);
+  }
+
+  entries(): { accountId: string; state: PlayerState }[] {
+    return [...this.rooms.values()].flatMap((room) => room.entries());
   }
 
   sweep(nowMs: number): void {

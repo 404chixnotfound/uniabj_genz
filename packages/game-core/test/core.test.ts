@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseWorld, type Block, type World } from '../../shared/src/world.ts';
-import { FIXED_DT, TUNING, spawnPlayer, stepPlayer, type MoveInput, type PlayerState } from '../src/movement.ts';
+import { FIXED_DT, TUNING, isPositionFree, spawnPlayer, stepPlayer, type MoveInput, type PlayerState } from '../src/movement.ts';
 import { cameraPosition } from '../src/camera.ts';
 import { findInteractable } from '../src/interaction.ts';
 import fixture from '../../../apps/web/content/world.dev.json' with { type: 'json' };
@@ -85,4 +85,15 @@ test('interaction picks the nearest in range', () => {
   const item = (id: string, x: number) => ({ id, x, z: 0, radius: 2, prompt: 'p', message: 'm' });
   assert.equal(findInteractable(0, 0, [item('far', 1.5), item('near', 0.5)])?.id, 'near');
   assert.equal(findInteractable(10, 0, [item('a', 0)]), null);
+});
+
+test('isPositionFree rejects blocks, boundary, bad numbers, and allows standing on top', () => {
+  const w = world([block({ x: 0, z: 0, width: 4, depth: 4, height: 3 })]);
+  assert.equal(isPositionFree(w, 5, 0, 5), true);
+  assert.equal(isPositionFree(w, 0, 0, 0), false);
+  assert.equal(isPositionFree(w, 0, 3, 0), true); // standing on the roof
+  assert.equal(isPositionFree(w, 0, 1.5, 0), false);
+  assert.equal(isPositionFree(w, 19.9, 0, 0), false); // outside the boundary
+  assert.equal(isPositionFree(w, Number.NaN, 0, 0), false);
+  assert.equal(isPositionFree(w, 5, -1, 5), false);
 });

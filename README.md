@@ -10,8 +10,12 @@ Multiplayer (Node 22.13+):
     npm install
     npm run play       # builds, then serves the game and WebSocket at http://localhost:8080
 
-Open that address in two browser windows. Use `PORT`, `HOST`, `MAX_PLAYERS_PER_ROOM`, `ALLOWED_ORIGINS`
-(see `.env.example`). `HOST` defaults to this computer only. The server has no login or TLS: do not expose it publicly.
+Open that address in two browser windows. Settings are environment variables (see `.env.example`):
+`PORT`, `HOST`, `MAX_PLAYERS_PER_ROOM`, `ALLOWED_ORIGINS`, `DATABASE_PATH`, `GENZ_SESSION_SECRET`,
+`GUEST_RETENTION_DAYS`. `HOST` defaults to this computer only. There is no TLS: do not expose it publicly.
+First visit creates a guest account (stored in this browser). Name and last position are saved in a SQLite file
+(`data/genz.sqlite`, git-ignored; needs Node 22.13+, prints an experimental-SQLite warning). Clearing browser data
+means a new guest. `NODE_ENV=production` refuses to start without `GENZ_SESSION_SECRET` (32+ chars).
 If a page is served without a game server behind it, it falls back to single-player after a few seconds.
 
 Development (Node 22.13+):
@@ -26,8 +30,8 @@ After the lockfile is committed, use `npm ci` for clean installs.
 Work on a branch and open a pull request into `main`. CI (`.github/workflows/ci.yml`) runs on pull
 requests and on pushes to `main`. It fails until `package-lock.json` is committed.
 
-`PORT` optionally overrides the dev server port. No other environment variables or secrets.
-The server listens on localhost only.
+`PORT` optionally overrides the dev server port. `GENZ_SESSION_SECRET` is a real secret in production:
+never commit it. Dev mode generates one and stores it in the local database.
 
 ## Controls
 WASD move, Shift run, Space jump, E use, drag to look. Keys, sensitivity and graphics are in Settings.
@@ -43,8 +47,8 @@ Touch devices get a movement stick and Run/Use/Jump buttons.
 `apps/api` is added when its milestone starts.
 
 ## Known limitations
-- Multiplayer is a spike: guest sessions only, no accounts, no persistence across server restarts, no player collision,
-  everyone in a room sees everyone. See ADR 0005. No economy, audio, vehicles or payments.
+- Multiplayer is early: guest accounts only (no email, social login or recovery; lose browser data = lose the guest),
+  position and name persist, nothing else does. No player collision, everyone in a room sees everyone. ADR 0005, 0006. No economy, audio, vehicles or payments.
 - Temporary box renderer (ADR 0001). No physics engine, art assets, LOD, culling or instancing.
 - Collision uses axis-aligned boxes only.
 - Multiplayer verified with two headless Chromium pages on one machine only. Not tested over real networks, on

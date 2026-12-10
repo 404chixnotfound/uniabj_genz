@@ -1,5 +1,5 @@
 /** Wire protocol between browser and game server. Every received message is untrusted and validated. */
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 export const DEFAULT_ROOM = 'main';
 export const LIMITS = {
   maxMessageBytes: 4096,
@@ -8,7 +8,8 @@ export const LIMITS = {
   maxPlayersInSnapshot: 256,
 } as const;
 export const ROOM_ID_PATTERN = /^[a-z0-9-]{1,24}$/;
-export const TOKEN_PATTERN = /^[0-9a-f]{32}$/;
+/** Opaque to the client: issued by the server, only checked for shape here. */
+export const SESSION_PATTERN = /^[A-Za-z0-9._-]{1,200}$/;
 
 export interface InputCmd {
   /** Starts at 1 for every connection and must strictly increase. */
@@ -32,12 +33,12 @@ export interface SnapPlayer {
 }
 
 export type ClientMessage =
-  | { t: 'hello'; v: number; room: string; name: string | null; token: string | null }
+  | { t: 'hello'; v: number; room: string; name: string | null; session: string }
   | { t: 'input'; inputs: InputCmd[] };
 
 export const ERROR_CODES = [
   'bad_message', 'bad_version', 'rate_limited', 'room_full', 'too_many_rooms',
-  'not_joined', 'kicked', 'replaced', 'timeout',
+  'not_joined', 'kicked', 'replaced', 'timeout', 'unauthorized',
 ] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
 
@@ -45,9 +46,11 @@ export interface WelcomeMessage {
   t: 'welcome';
   v: number;
   id: number;
-  token: string;
   room: string;
+  /** Rejoined a player who was still in the room after a dropped connection. */
   resumed: boolean;
+  /** Position was loaded from the saved profile. */
+  restored: boolean;
   tickHz: number;
   snapshotHz: number;
   you: SnapPlayer;
@@ -132,7 +135,7 @@ export function parseClientMessage(raw: string): Parsed<ClientMessage> {
         v: int(m.v, 'v', 0, 1_000_000),
         room: m.room === undefined || m.room === null ? DEFAULT_ROOM : matching(m.room, 'room', ROOM_ID_PATTERN),
         name: m.name === undefined || m.name === null ? null : text(m.name, 'name', 64),
-        token: m.token === undefined || m.token === null ? null : matching(m.token, 'token', TOKEN_PATTERN),
+        session: matching(m.session, 'session', SESSION_PATTERN),
       };
     }
     if (m.t === 'input') {
@@ -169,9 +172,9 @@ export function parseServerMessage(raw: string): Parsed<ServerMessage> {
         t: 'welcome',
         v: int(m.v, 'v', 0, 1_000_000),
         id: int(m.id, 'id', 1, 2_147_483_647),
-        token: matching(m.token, 'token', TOKEN_PATTERN),
         room: matching(m.room, 'room', ROOM_ID_PATTERN),
         resumed: bool(m.resumed, 'resumed'),
+        restored: bool(m.restored, 'restored'),
         tickHz: ranged(m.tickHz, 'tickHz', 1, 240),
         snapshotHz: ranged(m.snapshotHz, 'snapshotHz', 1, 240),
         you: snapPlayer(m.you, 'you'),

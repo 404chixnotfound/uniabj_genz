@@ -1,0 +1,2424 @@
+diff --git a/.env.example b/.env.example
+index 14abd62..1443753 100644
+--- a/.env.example
++++ b/.env.example
+@@ -6,3 +6,10 @@ HOST=127.0.0.1
+ MAX_PLAYERS_PER_ROOM=16
+ # Comma-separated extra browser origins allowed to open a WebSocket, e.g. https://play.example.com
+ ALLOWED_ORIGINS=
++# SQLite file for accounts and saved positions. Default data/genz.sqlite (git-ignored).
++DATABASE_PATH=
++# REQUIRED when NODE_ENV=production: 32+ random characters, kept secret. Changing it logs every player out.
++# Dev: leave empty, a random one is stored in the local database.
++GENZ_SESSION_SECRET=
++# Guest accounts unseen for this many days are deleted at startup. Default 180.
++GUEST_RETENTION_DAYS=180
+diff --git a/.gitignore b/.gitignore
+index 11ff3c5..e32b1c4 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -4,3 +4,4 @@ dist/
+ .env.*
+ !.env.example
+ *.log
++data/
+diff --git a/README.md b/README.md
+index 8fc71e9..9ab4e73 100644
+--- a/README.md
++++ b/README.md
+@@ -10,8 +10,12 @@ Multiplayer (Node 22.13+):
+     npm install
+     npm run play       # builds, then serves the game and WebSocket at http://localhost:8080
+ 
+-Open that address in two browser windows. Use `PORT`, `HOST`, `MAX_PLAYERS_PER_ROOM`, `ALLOWED_ORIGINS`
+-(see `.env.example`). `HOST` defaults to this computer only. The server has no login or TLS: do not expose it publicly.
++Open that address in two browser windows. Settings are environment variables (see `.env.example`):
++`PORT`, `HOST`, `MAX_PLAYERS_PER_ROOM`, `ALLOWED_ORIGINS`, `DATABASE_PATH`, `GENZ_SESSION_SECRET`,
++`GUEST_RETENTION_DAYS`. `HOST` defaults to this computer only. There is no TLS: do not expose it publicly.
++First visit creates a guest account (stored in this browser). Name and last position are saved in a SQLite file
++(`data/genz.sqlite`, git-ignored; needs Node 22.13+, prints an experimental-SQLite warning). Clearing browser data
++means a new guest. `NODE_ENV=production` refuses to start without `GENZ_SESSION_SECRET` (32+ chars).
+ If a page is served without a game server behind it, it falls back to single-player after a few seconds.
+ 
+ Development (Node 22.13+):
+@@ -26,8 +30,8 @@ After the lockfile is committed, use `npm ci` for clean installs.
+ Work on a branch and open a pull request into `main`. CI (`.github/workflows/ci.yml`) runs on pull
+ requests and on pushes to `main`. It fails until `package-lock.json` is committed.
+ 
+-`PORT` optionally overrides the dev server port. No other environment variables or secrets.
+-The server listens on localhost only.
++`PORT` optionally overrides the dev server port. `GENZ_SESSION_SECRET` is a real secret in production:
++never commit it. Dev mode generates one and stores it in the local database.
+ 
+ ## Controls
+ WASD move, Shift run, Space jump, E use, drag to look. Keys, sensitivity and graphics are in Settings.
+@@ -43,8 +47,8 @@ Touch devices get a movement stick and Run/Use/Jump buttons.
+ `apps/api` is added when its milestone starts.
+ 
+ ## Known limitations
+-- Multiplayer is a spike: guest sessions only, no accounts, no persistence across server restarts, no player collision,
+-  everyone in a room sees everyone. See ADR 0005. No economy, audio, vehicles or payments.
++- Multiplayer is early: guest accounts only (no email, social login or recovery; lose browser data = lose the guest),
++  position and name persist, nothing else does. No player collision, everyone in a room sees everyone. ADR 0005, 0006. No economy, audio, vehicles or payments.
+ - Temporary box renderer (ADR 0001). No physics engine, art assets, LOD, culling or instancing.
+ - Collision uses axis-aligned boxes only.
+ - Multiplayer verified with two headless Chromium pages on one machine only. Not tested over real networks, on
+diff --git a/apps/game-server/src/main.ts b/apps/game-server/src/main.ts
+index 7142d8f..7baaaec 100644
+--- a/apps/game-server/src/main.ts
++++ b/apps/game-server/src/main.ts
+@@ -2,6 +2,8 @@ import { fileURLToPath } from 'node:url';
+ import { parseWorld } from '../../../packages/shared/src/world.ts';
+ import content from '../../web/content/world.dev.json' with { type: 'json' };
+ import { startGameServer } from './server.ts';
++import { createSessionCodec, resolveSecret } from './session.ts';
++import { openSqliteStore } from './sqlite-store.ts';
+ 
+ const envNumber = (name: string, fallback: number): number => {
+   const raw = process.env[name];
+@@ -10,20 +12,44 @@ const envNumber = (name: string, fallback: number): number => {
+   if (!Number.isInteger(n) || n <= 0) throw new Error(`${name} must be a positive integer`);
+   return n;
+ };
++const log = (event: string, data?: Record<string, unknown>) =>
++  console.log(JSON.stringify({ time: new Date().toISOString(), event, ...data })); // Never log session tokens.
+ 
++const production = process.env.NODE_ENV === 'production';
+ const host = process.env.HOST || '127.0.0.1';
++const databasePath = process.env.DATABASE_PATH || fileURLToPath(new URL('../../../data/genz.sqlite', import.meta.url));
++const store = openSqliteStore(databasePath);
++const { secret, source } = resolveSecret(process.env.GENZ_SESSION_SECRET, store, production);
++if (source === 'dev-database') {
++  console.warn('Using a development session secret stored in the database. Set GENZ_SESSION_SECRET for anything else.');
++}
++const retentionDays = envNumber('GUEST_RETENTION_DAYS', 180);
++const purged = store.purgeInactiveGuests(Date.now() - retentionDays * 86_400_000);
++if (purged > 0) log('guests_purged', { count: purged, retentionDays });
++
+ const server = await startGameServer({
+   world: parseWorld(content),
++  worldId: 'dev-fixture',
++  store,
++  sessions: createSessionCodec(secret),
+   host,
+   port: envNumber('PORT', 8080),
+   maxPlayersPerRoom: envNumber('MAX_PLAYERS_PER_ROOM', 16),
+   htmlPath: fileURLToPath(new URL('../../../dist/index.html', import.meta.url)),
+   allowedOrigins: (process.env.ALLOWED_ORIGINS ?? '').split(',').map((s) => s.trim()).filter(Boolean),
+-  // Structured, secret-free logs. Session tokens are never logged.
+-  log: (event, data) => console.log(JSON.stringify({ time: new Date().toISOString(), event, ...data })),
++  log,
+ });
+-console.log(`GEN Z server: http://${host}:${server.port}  (no accounts or TLS yet: do not expose publicly)`);
++console.log(`GEN Z server: http://${host}:${server.port}  (guest accounts only, no TLS: do not expose publicly)`);
++console.log(`Database: ${databasePath}`);
+ 
+-const stop = () => void server.close().then(() => process.exit(0));
++let stopping = false;
++const stop = () => {
++  if (stopping) return;
++  stopping = true;
++  void server.close().then(() => {
++    store.close();
++    process.exit(0);
++  });
++};
+ process.on('SIGINT', stop);
+ process.on('SIGTERM', stop);
+diff --git a/apps/game-server/src/migrations.ts b/apps/game-server/src/migrations.ts
+new file mode 100644
+index 0000000..11fa5af
+--- /dev/null
++++ b/apps/game-server/src/migrations.ts
+@@ -0,0 +1,77 @@
++import type { DatabaseSync } from 'node:sqlite';
++
++export interface Migration {
++  version: number;
++  name: string;
++  sql: string;
++}
++
++/**
++ * Append only. Never edit a migration that has shipped: add a new one.
++ * These tables are the GAME domain only. Marketplace data lives elsewhere and is never joined to it by default.
++ */
++export const MIGRATIONS: readonly Migration[] = [
++  {
++    version: 1,
++    name: 'accounts_profiles_player_state',
++    sql: `
++      CREATE TABLE accounts (
++        id TEXT PRIMARY KEY,
++        kind TEXT NOT NULL CHECK (kind IN ('guest')),
++        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
++        created_at INTEGER NOT NULL,
++        last_seen_at INTEGER NOT NULL
++      ) STRICT;
++      CREATE INDEX accounts_last_seen ON accounts (last_seen_at);
++      CREATE TABLE profiles (
++        account_id TEXT PRIMARY KEY REFERENCES accounts (id) ON DELETE CASCADE,
++        display_name TEXT NOT NULL CHECK (length(display_name) BETWEEN 1 AND 16),
++        updated_at INTEGER NOT NULL
++      ) STRICT;
++      CREATE TABLE player_state (
++        account_id TEXT NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
++        world_id TEXT NOT NULL,
++        x REAL NOT NULL,
++        y REAL NOT NULL,
++        z REAL NOT NULL,
++        facing REAL NOT NULL,
++        updated_at INTEGER NOT NULL,
++        PRIMARY KEY (account_id, world_id)
++      ) STRICT;
++      CREATE TABLE meta (
++        key TEXT PRIMARY KEY,
++        value TEXT NOT NULL
++      ) STRICT;
++    `,
++  },
++];
++
++export function latestVersion(): number {
++  return MIGRATIONS[MIGRATIONS.length - 1]!.version;
++}
++
++export function migrate(db: DatabaseSync, nowMs = Date.now()): number[] {
++  db.exec(
++    'CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL) STRICT',
++  );
++  const row = db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get() as { v: number | null } | undefined;
++  const current = row?.v ?? 0;
++  if (current > latestVersion()) {
++    throw new Error(`Database schema version ${current} is newer than this server supports (${latestVersion()}). Upgrade the server.`);
++  }
++  const applied: number[] = [];
++  for (const m of MIGRATIONS) {
++    if (m.version <= current) continue;
++    db.exec('BEGIN');
++    try {
++      db.exec(m.sql);
++      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(m.version, m.name, nowMs);
++      db.exec('COMMIT');
++    } catch (error) {
++      db.exec('ROLLBACK');
++      throw error;
++    }
++    applied.push(m.version);
++  }
++  return applied;
++}
+diff --git a/apps/game-server/src/rate-limit.ts b/apps/game-server/src/rate-limit.ts
+index cc356ea..c62b9d8 100644
+--- a/apps/game-server/src/rate-limit.ts
++++ b/apps/game-server/src/rate-limit.ts
+@@ -20,3 +20,24 @@ export class TokenBucket {
+     return true;
+   }
+ }
++
++/** One token bucket per key (for example, per IP address). Memory is bounded. */
++export class KeyedLimiter {
++  private readonly buckets = new Map<string, TokenBucket>();
++
++  constructor(
++    private readonly capacity: number,
++    private readonly refillPerSecond: number,
++    private readonly maxKeys = 10_000,
++  ) {}
++
++  take(key: string, nowMs: number): boolean {
++    let bucket = this.buckets.get(key);
++    if (!bucket) {
++      if (this.buckets.size >= this.maxKeys) this.buckets.clear(); // Crude but bounded; fine for this stage.
++      bucket = new TokenBucket(this.capacity, this.refillPerSecond);
++      this.buckets.set(key, bucket);
++    }
++    return bucket.take(nowMs);
++  }
++}
+diff --git a/apps/game-server/src/room.ts b/apps/game-server/src/room.ts
+index 9e39885..6d091e8 100644
+--- a/apps/game-server/src/room.ts
++++ b/apps/game-server/src/room.ts
+@@ -1,8 +1,7 @@
+ /** Authoritative room logic. No sockets or timers in here: time is passed in, so it is fully testable. */
+-import { randomBytes } from 'node:crypto';
+ import type { World } from '../../../packages/shared/src/world.ts';
+ import { LIMITS, type InputCmd, type SnapPlayer } from '../../../packages/shared/src/protocol.ts';
+-import { FIXED_DT, spawnPlayer, stepPlayer, type PlayerState } from '../../../packages/game-core/src/movement.ts';
++import { FIXED_DT, isPositionFree, spawnPlayer, stepPlayer, type PlayerState } from '../../../packages/game-core/src/movement.ts';
+ 
+ /** Inputs waiting to be simulated per player. Extra inputs are dropped. */
+ export const MAX_QUEUE = 30;
+@@ -36,9 +35,16 @@ export function spawnState(world: World, slot: number): PlayerState {
+ 
+ const round = (v: number) => Math.round(v * 1000) / 1000;
+ 
++export interface RestoreState {
++  x: number;
++  y: number;
++  z: number;
++  facing: number;
++}
++
+ interface PlayerRecord {
+   id: number;
+-  token: string;
++  accountId: string;
+   name: string;
+   slot: number;
+   state: PlayerState;
+@@ -51,72 +57,91 @@ interface PlayerRecord {
+ }
+ 
+ export type JoinOutcome =
+-  | { ok: true; id: number; token: string; resumed: boolean }
++  | { ok: true; id: number; resumed: boolean; restored: boolean }
+   | { ok: false; code: 'room_full' };
+ 
++export type RemoveHook = (accountId: string, state: PlayerState) => void;
++
+ export type InputOutcome = { ok: true; dropped: number } | { ok: false; reason: string };
+ 
+ export class Room {
+   tick = 0;
+   private nextId = 1;
+   private readonly players = new Map<number, PlayerRecord>();
+-  private readonly byToken = new Map<string, PlayerRecord>();
++  private readonly byAccount = new Map<string, PlayerRecord>();
+ 
+   constructor(
+     readonly id: string,
+     private readonly world: World,
+     private readonly maxPlayers: number,
+     private readonly graceMs: number,
++    private readonly onRemove: RemoveHook = () => {},
+   ) {}
+ 
+   get size(): number {
+     return this.players.size;
+   }
+ 
+-  join(rawName: string | null, token: string | null): JoinOutcome {
+-    const existing = token === null ? undefined : this.byToken.get(token);
++  /**
++   * `name` is already resolved from the profile. A player who is still in the room (connection dropped
++   * or replaced) is resumed in place; otherwise `restore` is used if it is a valid spot, else a spawn slot.
++   */
++  join(accountId: string, name: string, restore: RestoreState | null): JoinOutcome {
++    const existing = this.byAccount.get(accountId);
+     if (existing) {
+-      // Resume: keep position and identity, restart input numbering.
+       existing.connected = true;
+       existing.detachedAt = null;
+       existing.queue = [];
+       existing.budget = 0;
+       existing.lastSeq = 0;
+       existing.ackSeq = 0;
+-      const name = sanitizeName(rawName);
+-      if (name) existing.name = name;
+-      return { ok: true, id: existing.id, token: existing.token, resumed: true };
++      existing.name = name;
++      return { ok: true, id: existing.id, resumed: true, restored: false };
+     }
+     if (this.players.size >= this.maxPlayers) return { ok: false, code: 'room_full' };
+     const used = new Set([...this.players.values()].map((p) => p.slot));
+     let slot = 0;
+     while (used.has(slot)) slot++;
++    const usable = restore !== null && isPositionFree(this.world, restore.x, restore.y, restore.z);
++    const state: PlayerState = usable
++      ? { x: restore.x, y: restore.y, z: restore.z, vy: 0, facing: restore.facing, grounded: restore.y <= 0 }
++      : spawnState(this.world, slot);
+     const id = this.nextId++;
+     const record: PlayerRecord = {
+-      id,
+-      token: randomBytes(16).toString('hex'),
+-      name: sanitizeName(rawName) ?? `Guest-${id}`,
+-      slot,
+-      state: spawnState(this.world, slot),
+-      queue: [],
+-      budget: 0,
+-      lastSeq: 0,
+-      ackSeq: 0,
+-      connected: true,
+-      detachedAt: null,
++      id, accountId, name, slot, state, queue: [], budget: 0, lastSeq: 0, ackSeq: 0, connected: true, detachedAt: null,
+     };
+     this.players.set(id, record);
+-    this.byToken.set(record.token, record);
+-    return { ok: true, id, token: record.token, resumed: false };
++    this.byAccount.set(accountId, record);
++    return { ok: true, id, resumed: false, restored: usable };
+   }
+ 
+   /** The connection dropped. The player stays in place, invisible and idle, until the grace period ends. */
+-  detach(id: number, nowMs: number): void {
++  detach(id: number, nowMs: number): { accountId: string; state: PlayerState } | null {
+     const p = this.players.get(id);
+-    if (!p) return;
++    if (!p) return null;
+     p.connected = false;
+     p.detachedAt = nowMs;
+     p.queue = [];
++    return { accountId: p.accountId, state: p.state };
++  }
++
++  /** Remove a player immediately (for example, when the same account joins another room). */
++  removeAccount(accountId: string): boolean {
++    const p = this.byAccount.get(accountId);
++    if (!p) return false;
++    this.drop(p);
++    return true;
++  }
++
++  /** Everyone in the room, connected or not, for saving. */
++  entries(): { accountId: string; state: PlayerState }[] {
++    return [...this.players.values()].map((p) => ({ accountId: p.accountId, state: p.state }));
++  }
++
++  private drop(p: PlayerRecord): void {
++    this.players.delete(p.id);
++    this.byAccount.delete(p.accountId);
++    this.onRemove(p.accountId, p.state);
+   }
+ 
+   /** Remove players whose grace period has ended. */
+@@ -124,8 +149,7 @@ export class Room {
+     const removed: number[] = [];
+     for (const p of this.players.values()) {
+       if (!p.connected && p.detachedAt !== null && nowMs - p.detachedAt >= this.graceMs) {
+-        this.players.delete(p.id);
+-        this.byToken.delete(p.token);
++        this.drop(p);
+         removed.push(p.id);
+       }
+     }
+@@ -197,10 +221,12 @@ export interface ManagerOptions {
+   maxRooms: number;
+   maxPlayersPerRoom: number;
+   graceMs: number;
++  /** Called whenever a player leaves a room for good, so their state can be saved. */
++  onRemove?: RemoveHook;
+ }
+ 
+ export type ManagerJoin =
+-  | { ok: true; room: Room; id: number; token: string; resumed: boolean }
++  | { ok: true; room: Room; id: number; resumed: boolean; restored: boolean }
+   | { ok: false; code: 'room_full' | 'too_many_rooms' };
+ 
+ export class RoomManager {
+@@ -225,14 +251,14 @@ export class RoomManager {
+     return this.rooms.get(roomId);
+   }
+ 
+-  join(roomId: string, name: string | null, token: string | null): ManagerJoin {
++  join(roomId: string, accountId: string, name: string, restore: RestoreState | null): ManagerJoin {
+     let room = this.rooms.get(roomId);
+     if (!room) {
+       if (this.rooms.size >= this.options.maxRooms) return { ok: false, code: 'too_many_rooms' };
+-      room = new Room(roomId, this.world, this.options.maxPlayersPerRoom, this.options.graceMs);
++      room = new Room(roomId, this.world, this.options.maxPlayersPerRoom, this.options.graceMs, this.options.onRemove);
+       this.rooms.set(roomId, room);
+     }
+-    const result = room.join(name, token);
++    const result = room.join(accountId, name, restore);
+     if (!result.ok) {
+       if (room.size === 0) this.rooms.delete(roomId);
+       return result;
+@@ -244,6 +270,10 @@ export class RoomManager {
+     for (const room of this.rooms.values()) room.advance(dt);
+   }
+ 
++  entries(): { accountId: string; state: PlayerState }[] {
++    return [...this.rooms.values()].flatMap((room) => room.entries());
++  }
++
+   sweep(nowMs: number): void {
+     for (const [id, room] of this.rooms) {
+       room.sweep(nowMs);
+diff --git a/apps/game-server/src/server.ts b/apps/game-server/src/server.ts
+index 3d4f030..5f215cd 100644
+--- a/apps/game-server/src/server.ts
++++ b/apps/game-server/src/server.ts
+@@ -6,8 +6,11 @@ import type { World } from '../../../packages/shared/src/world.ts';
+ import {
+   LIMITS, PROTOCOL_VERSION, parseClientMessage, type ErrorCode, type ErrorMessage, type WelcomeMessage,
+ } from '../../../packages/shared/src/protocol.ts';
+-import { TokenBucket } from './rate-limit.ts';
+-import { RoomManager } from './room.ts';
++import type { PlayerState } from '../../../packages/game-core/src/movement.ts';
++import { KeyedLimiter, TokenBucket } from './rate-limit.ts';
++import { RoomManager, sanitizeName } from './room.ts';
++import type { SessionCodec } from './session.ts';
++import type { Store } from './store.ts';
+ 
+ const OPEN = 1;
+ /** Protocol violations tolerated per connection before it is closed. */
+@@ -15,6 +18,10 @@ export const MAX_STRIKES = 10;
+ 
+ export interface ServerOptions {
+   world: World;
++  /** Identifies the world in saved player data. */
++  worldId: string;
++  store: Store;
++  sessions: SessionCodec;
+   port?: number;
+   host?: string;
+   /** Built single-file client served at `/`. */
+@@ -22,12 +29,17 @@ export interface ServerOptions {
+   maxPlayersPerRoom?: number;
+   maxRooms?: number;
+   maxConnections?: number;
++  maxAccounts?: number;
++  /** New guest accounts allowed per IP address: a burst, then this many per minute. */
++  guestBurst?: number;
++  guestPerMinute?: number;
+   graceMs?: number;
+   helloTimeoutMs?: number;
+   sweepMs?: number;
++  autosaveMs?: number;
+   tickHz?: number;
+   snapshotHz?: number;
+-  /** Extra browser origins allowed to open a WebSocket. Same-host origins are always allowed. */
++  /** Extra browser origins allowed to open a WebSocket or create a guest. Same-host origins are always allowed. */
+   allowedOrigins?: string[];
+   log?: (event: string, data?: Record<string, unknown>) => void;
+ }
+@@ -37,6 +49,7 @@ export interface GameServer {
+   rooms: RoomManager;
+   /** Abruptly drops every connection, like a network failure. For tests and chaos checks. */
+   dropConnections(): void;
++  /** Stops the server after saving every player. Does not close the store. */
+   close(): Promise<void>;
+ }
+ 
+@@ -45,26 +58,47 @@ interface Conn {
+   bucket: TokenBucket;
+   alive: boolean;
+   strikes: number;
++  accountId: string | null;
+   roomId: string | null;
+   playerId: number | null;
+   helloTimer: ReturnType<typeof setTimeout> | null;
+ }
+ 
+-const key = (roomId: string, playerId: number) => `${roomId}/${playerId}`;
+-
+ export async function startGameServer(options: ServerOptions): Promise<GameServer> {
++  const { store, sessions, worldId } = options;
+   const tickHz = options.tickHz ?? 60;
+   const snapshotHz = options.snapshotHz ?? 20;
+   const helloTimeoutMs = options.helloTimeoutMs ?? 5000;
+   const maxConnections = options.maxConnections ?? 200;
++  const maxAccounts = options.maxAccounts ?? 10_000;
+   const log = options.log ?? (() => {});
++  const guestLimiter = new KeyedLimiter(options.guestBurst ?? 5, (options.guestPerMinute ?? 5) / 60);
++
++  /** Saving must never crash the server: a failed save is logged and retried at the next opportunity. */
++  const save = (entries: readonly { accountId: string; state: PlayerState }[]) => {
++    try {
++      store.saveStates(worldId, entries, Date.now());
++    } catch (error) {
++      log('save_failed', { count: entries.length, error: error instanceof Error ? error.message : 'unknown' });
++    }
++  };
++  const touch = (accountId: string) => {
++    try {
++      store.touch(accountId, Date.now());
++    } catch (error) {
++      log('touch_failed', { error: error instanceof Error ? error.message : 'unknown' });
++    }
++  };
+   const rooms = new RoomManager(options.world, {
+     maxRooms: options.maxRooms ?? 20,
+     maxPlayersPerRoom: options.maxPlayersPerRoom ?? 16,
+     graceMs: options.graceMs ?? 30_000,
++    onRemove: (accountId, state) => save([{ accountId, state }]),
+   });
+   const conns = new Set<Conn>();
+-  const byPlayer = new Map<string, Conn>();
++  const byAccount = new Map<string, Conn>();
++  /** Once shutdown starts, everything has been saved: late socket events must not touch the store. */
++  let closing = false;
+ 
+   const sendText = (conn: Conn, text: string) => {
+     if (conn.ws.readyState !== OPEN) return;
+@@ -86,18 +120,49 @@ export async function startGameServer(options: ServerOptions): Promise<GameServe
+     sendText(conn, JSON.stringify(error));
+   };
+ 
++  const originAllowed = (req: IncomingMessage): boolean => {
++    const origin = req.headers.origin;
++    if (origin === undefined) return true; // Not a browser.
++    if (options.allowedOrigins?.includes(origin)) return true;
++    try {
++      return new URL(origin).host === req.headers.host;
++    } catch {
++      return false;
++    }
++  };
++
++  const headers = {
++    'x-content-type-options': 'nosniff',
++    'referrer-policy': 'no-referrer',
++    'x-frame-options': 'DENY',
++    'cache-control': 'no-store',
++  };
++  const json = (res: ServerResponse, status: number, body: unknown, extra: Record<string, string> = {}) => {
++    res.writeHead(status, { ...headers, ...extra, 'content-type': 'application/json' }).end(JSON.stringify(body));
++  };
++
+   const serveHttp = async (req: IncomingMessage, res: ServerResponse) => {
+-    const headers = {
+-      'x-content-type-options': 'nosniff',
+-      'referrer-policy': 'no-referrer',
+-      'x-frame-options': 'DENY',
+-      'cache-control': 'no-store',
+-    };
++    const path = (req.url ?? '/').split('?')[0];
++
++    if (path === '/api/guest') {
++      req.resume(); // No body is expected; discard anything sent.
++      if (req.method !== 'POST') return void res.writeHead(405, { ...headers, allow: 'POST' }).end();
++      if (!originAllowed(req)) return void res.writeHead(403, headers).end();
++      const now = Date.now();
++      if (!guestLimiter.take(req.socket.remoteAddress ?? 'unknown', now)) {
++        return json(res, 429, { error: 'Too many new accounts from this address. Try again later.' }, { 'retry-after': '60' });
++      }
++      if (store.countAccounts() >= maxAccounts) return json(res, 503, { error: 'Registrations are closed.' });
++      const { account } = store.createGuest(now);
++      const { token, expiresAt } = sessions.issue(account.id, now);
++      log('guest_created');
++      return json(res, 201, { session: token, expiresAt });
++    }
++
+     if (req.method !== 'GET' && req.method !== 'HEAD') {
+       res.writeHead(405, { ...headers, allow: 'GET, HEAD' }).end();
+       return;
+     }
+-    const path = (req.url ?? '/').split('?')[0];
+     if (path === '/' || path === '/index.html') {
+       try {
+         const body = await readFile(options.htmlPath ?? '');
+@@ -107,11 +172,7 @@ export async function startGameServer(options: ServerOptions): Promise<GameServe
+       }
+       return;
+     }
+-    if (path === '/healthz') {
+-      res.writeHead(200, { ...headers, 'content-type': 'application/json' })
+-        .end(JSON.stringify({ ok: true, rooms: rooms.roomCount, players: rooms.playerCount }));
+-      return;
+-    }
++    if (path === '/healthz') return json(res, 200, { ok: true, rooms: rooms.roomCount, players: rooms.playerCount });
+     res.writeHead(404, headers).end();
+   };
+ 
+@@ -123,17 +184,6 @@ export async function startGameServer(options: ServerOptions): Promise<GameServe
+   });
+   const wss = new WebSocketServer({ noServer: true, maxPayload: LIMITS.maxMessageBytes, perMessageDeflate: false });
+ 
+-  const originAllowed = (req: IncomingMessage): boolean => {
+-    const origin = req.headers.origin;
+-    if (origin === undefined) return true; // Not a browser. Real auth arrives with accounts.
+-    if (options.allowedOrigins?.includes(origin)) return true;
+-    try {
+-      return new URL(origin).host === req.headers.host;
+-    } catch {
+-      return false;
+-    }
+-  };
+-
+   http.on('upgrade', (req, socket, head) => {
+     const reject = (status: string) => {
+       socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+@@ -153,7 +203,8 @@ export async function startGameServer(options: ServerOptions): Promise<GameServe
+ 
+   function onConnection(ws: WebSocket) {
+     const conn: Conn = {
+-      ws, bucket: new TokenBucket(60, 40), alive: true, strikes: 0, roomId: null, playerId: null, helloTimer: null,
++      ws, bucket: new TokenBucket(60, 40), alive: true, strikes: 0,
++      accountId: null, roomId: null, playerId: null, helloTimer: null,
+     };
+     conns.add(conn);
+     conn.helloTimer = setTimeout(() => fail(conn, 'timeout', 'No hello received.'), helloTimeoutMs);
+@@ -170,45 +221,72 @@ export async function startGameServer(options: ServerOptions): Promise<GameServe
+       const msg = parsed.value;
+ 
+       if (msg.t === 'hello') {
+-        if (conn.playerId !== null) return strike(conn, 'bad_message', 'Already joined.');
++        if (conn.accountId !== null) return strike(conn, 'bad_message', 'Already joined.');
+         if (msg.v !== PROTOCOL_VERSION) return fail(conn, 'bad_version', `Protocol version ${PROTOCOL_VERSION} required.`);
+-        const joined = rooms.join(msg.room, msg.name, msg.token);
++        const now = Date.now();
++        const accountId = sessions.verify(msg.session, now);
++        const account = accountId === null ? null : store.getAccount(accountId);
++        if (accountId === null || account === null || account.status !== 'active') {
++          return fail(conn, 'unauthorized', 'Session is not valid. Start a new one.');
++        }
++
++        // Resolve the display name: a valid requested name updates the profile.
++        let name = store.getDisplayName(accountId) ?? 'Guest';
++        const requested = sanitizeName(msg.name);
++        if (requested !== null && requested !== name) {
++          store.setDisplayName(accountId, requested, now);
++          name = requested;
++        }
++
++        // One live connection per account. Same room: the player is resumed in place.
++        // Different room: the old player is removed (and saved) first, so the saved position is current.
++        const previous = byAccount.get(accountId);
++        if (previous && previous !== conn) {
++          if (previous.roomId !== null && previous.roomId !== msg.room) rooms.get(previous.roomId)?.removeAccount(accountId);
++          byAccount.set(accountId, conn);
++          fail(previous, 'replaced', 'This account was opened somewhere else.');
++        }
++
++        const joined = rooms.join(msg.room, accountId, name, store.loadState(accountId, worldId));
+         if (!joined.ok) {
++          if (byAccount.get(accountId) === conn) byAccount.delete(accountId);
+           return fail(conn, joined.code, joined.code === 'room_full' ? 'Room is full.' : 'Too many rooms.');
+         }
+         if (conn.helloTimer) clearTimeout(conn.helloTimer);
+         conn.helloTimer = null;
++        conn.accountId = accountId;
+         conn.roomId = joined.room.id;
+         conn.playerId = joined.id;
+-        const k = key(joined.room.id, joined.id);
+-        const previous = byPlayer.get(k);
+-        byPlayer.set(k, conn);
+-        if (previous && previous !== conn) fail(previous, 'replaced', 'This session was opened somewhere else.');
++        byAccount.set(accountId, conn);
++        touch(accountId);
+         const you = joined.room.snapshotPlayer(joined.id);
+         if (!you) return fail(conn, 'bad_message', 'Join failed.');
+         const welcome: WelcomeMessage = {
+-          t: 'welcome', v: PROTOCOL_VERSION, id: joined.id, token: joined.token, room: joined.room.id,
+-          resumed: joined.resumed, tickHz, snapshotHz, you, players: joined.room.snapshotPlayers(),
++          t: 'welcome', v: PROTOCOL_VERSION, id: joined.id, room: joined.room.id, resumed: joined.resumed,
++          restored: joined.restored, tickHz, snapshotHz, you, players: joined.room.snapshotPlayers(),
+         };
+         sendText(conn, JSON.stringify(welcome));
+-        log('join', { room: joined.room.id, id: joined.id, resumed: joined.resumed });
++        log('join', { room: joined.room.id, id: joined.id, resumed: joined.resumed, restored: joined.restored });
+         return;
+       }
+ 
+       if (conn.roomId === null || conn.playerId === null) return strike(conn, 'not_joined', 'Send hello first.');
+-      const room = rooms.get(conn.roomId);
+-      const result = room?.handleInputs(conn.playerId, msg.inputs);
++      const result = rooms.get(conn.roomId)?.handleInputs(conn.playerId, msg.inputs);
+       if (!result || !result.ok) strike(conn, 'bad_message', result && !result.ok ? result.reason : 'Room not found.');
+     });
+     ws.on('close', () => {
+       if (conn.helloTimer) clearTimeout(conn.helloTimer);
+       conns.delete(conn);
+-      if (conn.roomId === null || conn.playerId === null) return;
+-      const k = key(conn.roomId, conn.playerId);
+-      // A newer connection may already own this player (session takeover).
+-      if (byPlayer.get(k) !== conn) return;
+-      byPlayer.delete(k);
+-      rooms.get(conn.roomId)?.detach(conn.playerId, Date.now());
++      if (closing) return;
++      if (conn.accountId === null || conn.roomId === null || conn.playerId === null) return;
++      // A newer connection may already own this account (session takeover).
++      if (byAccount.get(conn.accountId) !== conn) return;
++      byAccount.delete(conn.accountId);
++      const left = rooms.get(conn.roomId)?.detach(conn.playerId, Date.now());
++      if (left) {
++        save([left]);
++        touch(left.accountId);
++      }
+       log('leave', { room: conn.roomId, id: conn.playerId });
+     });
+   }
+@@ -238,6 +316,8 @@ export async function startGameServer(options: ServerOptions): Promise<GameServe
+   }, Math.round(1000 / tickHz));
+ 
+   const sweepTimer = setInterval(() => rooms.sweep(Date.now()), options.sweepMs ?? 1000);
++  // Periodic save bounds what a crash can lose.
++  const autosaveTimer = setInterval(() => save(rooms.entries()), options.autosaveMs ?? 30_000);
+   const heartbeat = setInterval(() => {
+     for (const conn of conns) {
+       if (!conn.alive) {
+@@ -263,9 +343,12 @@ export async function startGameServer(options: ServerOptions): Promise<GameServe
+       for (const conn of conns) conn.ws.terminate();
+     },
+     close() {
++      closing = true;
+       clearInterval(simTimer);
+       clearInterval(sweepTimer);
++      clearInterval(autosaveTimer);
+       clearInterval(heartbeat);
++      save(rooms.entries());
+       for (const conn of conns) {
+         if (conn.helloTimer) clearTimeout(conn.helloTimer);
+         conn.ws.terminate();
+diff --git a/apps/game-server/src/session.ts b/apps/game-server/src/session.ts
+new file mode 100644
+index 0000000..6ae1ea9
+--- /dev/null
++++ b/apps/game-server/src/session.ts
+@@ -0,0 +1,57 @@
++/** Signed session tokens: `v1.<accountId>.<expiresAtSeconds>.<hmac>`. Verified in constant time. */
++import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
++import type { Store } from './store.ts';
++
++export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
++export const MIN_SECRET_LENGTH = 32;
++const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
++
++export interface SessionCodec {
++  issue(accountId: string, nowMs: number): { token: string; expiresAt: number };
++  /** Returns the account id, or null for anything malformed, forged or expired. */
++  verify(token: string, nowMs: number): string | null;
++}
++
++export function createSessionCodec(secret: string): SessionCodec {
++  if (secret.length < MIN_SECRET_LENGTH) throw new Error(`Session secret must be at least ${MIN_SECRET_LENGTH} characters.`);
++  const sign = (payload: string) => createHmac('sha256', secret).update(payload).digest('base64url');
++  return {
++    issue(accountId, nowMs) {
++      const expiresAt = nowMs + SESSION_TTL_MS;
++      const payload = `v1.${accountId}.${Math.floor(expiresAt / 1000)}`;
++      return { token: `${payload}.${sign(payload)}`, expiresAt };
++    },
++    verify(token, nowMs) {
++      const parts = token.split('.');
++      if (parts.length !== 4 || parts[0] !== 'v1') return null;
++      const [version, id, expires, signature] = parts as [string, string, string, string];
++      if (!UUID.test(id) || !/^\d{1,12}$/.test(expires)) return null;
++      const expected = Buffer.from(sign(`${version}.${id}.${expires}`));
++      const given = Buffer.from(signature);
++      if (given.length !== expected.length || !timingSafeEqual(given, expected)) return null;
++      return Number(expires) * 1000 > nowMs ? id : null;
++    },
++  };
++}
++
++/**
++ * Production must supply GENZ_SESSION_SECRET. In development a random secret is generated once and kept in the
++ * development database so sessions survive restarts.
++ */
++export function resolveSecret(
++  fromEnv: string | undefined,
++  store: Store,
++  production: boolean,
++): { secret: string; source: 'env' | 'dev-database' } {
++  if (fromEnv) {
++    if (fromEnv.length < MIN_SECRET_LENGTH) throw new Error(`GENZ_SESSION_SECRET must be at least ${MIN_SECRET_LENGTH} characters.`);
++    return { secret: fromEnv, source: 'env' };
++  }
++  if (production) throw new Error('GENZ_SESSION_SECRET is required when NODE_ENV=production.');
++  let secret = store.getMeta('dev_session_secret');
++  if (!secret) {
++    secret = randomBytes(32).toString('hex');
++    store.setMeta('dev_session_secret', secret);
++  }
++  return { secret, source: 'dev-database' };
++}
+diff --git a/apps/game-server/src/sqlite-store.ts b/apps/game-server/src/sqlite-store.ts
+new file mode 100644
+index 0000000..7d6dd82
+--- /dev/null
++++ b/apps/game-server/src/sqlite-store.ts
+@@ -0,0 +1,107 @@
++import { randomUUID } from 'node:crypto';
++import { mkdirSync } from 'node:fs';
++import { dirname } from 'node:path';
++import { DatabaseSync } from 'node:sqlite';
++import { migrate } from './migrations.ts';
++import type { AccountRecord, SavedState, Store } from './store.ts';
++
++interface AccountRow {
++  id: string;
++  status: 'active' | 'suspended';
++  created_at: number;
++}
++
++/** Every query is parameterised: values are never concatenated into SQL. */
++export function openSqliteStore(path: string): Store {
++  if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
++  const db = new DatabaseSync(path);
++  db.exec('PRAGMA foreign_keys = ON');
++  db.exec('PRAGMA busy_timeout = 3000');
++  if (path !== ':memory:') db.exec('PRAGMA journal_mode = WAL');
++  migrate(db);
++
++  const tx = <T>(fn: () => T): T => {
++    db.exec('BEGIN');
++    try {
++      const result = fn();
++      db.exec('COMMIT');
++      return result;
++    } catch (error) {
++      db.exec('ROLLBACK');
++      throw error;
++    }
++  };
++
++  const insertAccount = db.prepare("INSERT INTO accounts (id, kind, status, created_at, last_seen_at) VALUES (?, 'guest', 'active', ?, ?)");
++  const insertProfile = db.prepare('INSERT INTO profiles (account_id, display_name, updated_at) VALUES (?, ?, ?)');
++  const selectAccount = db.prepare('SELECT id, status, created_at FROM accounts WHERE id = ?');
++  const selectName = db.prepare('SELECT display_name FROM profiles WHERE account_id = ?');
++  const updateName = db.prepare('UPDATE profiles SET display_name = ?, updated_at = ? WHERE account_id = ?');
++  const updateSeen = db.prepare('UPDATE accounts SET last_seen_at = ? WHERE id = ?');
++  const selectState = db.prepare('SELECT x, y, z, facing FROM player_state WHERE account_id = ? AND world_id = ?');
++  const upsertState = db.prepare(
++    `INSERT INTO player_state (account_id, world_id, x, y, z, facing, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
++     ON CONFLICT (account_id, world_id) DO UPDATE SET x = excluded.x, y = excluded.y, z = excluded.z,
++       facing = excluded.facing, updated_at = excluded.updated_at`,
++  );
++  const countAccounts = db.prepare('SELECT COUNT(*) AS n FROM accounts');
++  const purge = db.prepare("DELETE FROM accounts WHERE kind = 'guest' AND last_seen_at < ?");
++  const selectMeta = db.prepare('SELECT value FROM meta WHERE key = ?');
++  const upsertMeta = db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value');
++
++  const toAccount = (row: AccountRow): AccountRecord => ({ id: row.id, status: row.status, createdAt: row.created_at });
++
++  return {
++    createGuest(nowMs) {
++      const id = randomUUID();
++      const displayName = `Guest-${id.slice(0, 4)}`;
++      tx(() => {
++        insertAccount.run(id, nowMs, nowMs);
++        insertProfile.run(id, displayName, nowMs);
++      });
++      return { account: { id, status: 'active', createdAt: nowMs }, displayName };
++    },
++    getAccount(id) {
++      const row = selectAccount.get(id) as unknown as AccountRow | undefined;
++      return row ? toAccount(row) : null;
++    },
++    getDisplayName(id) {
++      const row = selectName.get(id) as { display_name: string } | undefined;
++      return row ? row.display_name : null;
++    },
++    setDisplayName(id, name, nowMs) {
++      updateName.run(name, nowMs, id);
++    },
++    touch(id, nowMs) {
++      updateSeen.run(nowMs, id);
++    },
++    loadState(id, worldId) {
++      const row = selectState.get(id, worldId) as unknown as SavedState | undefined;
++      return row ? { x: row.x, y: row.y, z: row.z, facing: row.facing } : null;
++    },
++    saveStates(worldId, entries, nowMs) {
++      if (entries.length === 0) return;
++      tx(() => {
++        for (const { accountId, state } of entries) {
++          upsertState.run(accountId, worldId, state.x, state.y, state.z, state.facing, nowMs);
++        }
++      });
++    },
++    countAccounts() {
++      return Number((countAccounts.get() as { n: number | bigint }).n);
++    },
++    purgeInactiveGuests(cutoffMs) {
++      return Number(purge.run(cutoffMs).changes);
++    },
++    getMeta(key) {
++      const row = selectMeta.get(key) as { value: string } | undefined;
++      return row ? row.value : null;
++    },
++    setMeta(key, value) {
++      upsertMeta.run(key, value);
++    },
++    close() {
++      db.close();
++    },
++  };
++}
+diff --git a/apps/game-server/src/store.ts b/apps/game-server/src/store.ts
+new file mode 100644
+index 0000000..2198cf4
+--- /dev/null
++++ b/apps/game-server/src/store.ts
+@@ -0,0 +1,30 @@
++/** Persistence contract. The SQLite store implements it today; a PostgreSQL store can replace it later. */
++export interface SavedState {
++  x: number;
++  y: number;
++  z: number;
++  facing: number;
++}
++
++export interface AccountRecord {
++  id: string;
++  status: 'active' | 'suspended';
++  createdAt: number;
++}
++
++export interface Store {
++  /** Creates an account and its profile together. */
++  createGuest(nowMs: number): { account: AccountRecord; displayName: string };
++  getAccount(id: string): AccountRecord | null;
++  getDisplayName(id: string): string | null;
++  setDisplayName(id: string, name: string, nowMs: number): void;
++  touch(id: string, nowMs: number): void;
++  loadState(id: string, worldId: string): SavedState | null;
++  saveStates(worldId: string, entries: readonly { accountId: string; state: SavedState }[], nowMs: number): void;
++  countAccounts(): number;
++  /** Deletes guest accounts (and their data) not seen since the cutoff. Returns how many. */
++  purgeInactiveGuests(cutoffMs: number): number;
++  getMeta(key: string): string | null;
++  setMeta(key: string, value: string): void;
++  close(): void;
++}
+diff --git a/apps/game-server/test/data.test.ts b/apps/game-server/test/data.test.ts
+new file mode 100644
+index 0000000..1d5a945
+--- /dev/null
++++ b/apps/game-server/test/data.test.ts
+@@ -0,0 +1,144 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { mkdtemp, rm } from 'node:fs/promises';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { DatabaseSync } from 'node:sqlite';
++import { MIGRATIONS, latestVersion, migrate } from '../src/migrations.ts';
++import { openSqliteStore } from '../src/sqlite-store.ts';
++import { SESSION_TTL_MS, createSessionCodec, resolveSecret } from '../src/session.ts';
++import { KeyedLimiter } from '../src/rate-limit.ts';
++
++const SECRET = 'a'.repeat(32);
++const withTempDb = async (fn: (path: string) => void | Promise<void>) => {
++  const dir = await mkdtemp(join(tmpdir(), 'genz-db-'));
++  try {
++    await fn(join(dir, 'nested', 'test.sqlite'));
++  } finally {
++    await rm(dir, { recursive: true, force: true });
++  }
++};
++
++test('migrations: fresh database reaches the latest version, and rerunning is a no-op', () => {
++  const db = new DatabaseSync(':memory:');
++  assert.deepEqual(migrate(db), MIGRATIONS.map((m) => m.version));
++  assert.deepEqual(migrate(db), []);
++  const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((t) => t.name);
++  for (const t of ['accounts', 'profiles', 'player_state', 'meta', 'schema_migrations']) assert.ok(tables.includes(t), t);
++});
++test('migrations: refuses a database from a newer server', () => {
++  const db = new DatabaseSync(':memory:');
++  migrate(db);
++  db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(latestVersion() + 1, 'future', 0);
++  assert.throws(() => migrate(db), /newer than this server/);
++});
++test('migrations: a failing migration rolls back completely', () => {
++  const db = new DatabaseSync(':memory:');
++  db.exec('CREATE TABLE accounts (id TEXT)'); // Collides with migration 1.
++  assert.throws(() => migrate(db));
++  const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((t) => t.name);
++  assert.ok(!tables.includes('profiles'), 'partial migration must not remain');
++  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get() as { n: number }).n, 0);
++});
++
++test('store: guests get unique ids and default names; data is keyed per world', () => {
++  const store = openSqliteStore(':memory:');
++  const a = store.createGuest(1000);
++  const b = store.createGuest(1000);
++  assert.notEqual(a.account.id, b.account.id);
++  assert.match(a.displayName, /^Guest-[0-9a-f]{4}$/);
++  assert.equal(store.getDisplayName(a.account.id), a.displayName);
++  assert.equal(store.countAccounts(), 2);
++  assert.equal(store.getAccount('nope'), null);
++  store.saveStates('w1', [{ accountId: a.account.id, state: { x: 1, y: 2, z: 3, facing: 0.5 } }], 5);
++  assert.deepEqual(store.loadState(a.account.id, 'w1'), { x: 1, y: 2, z: 3, facing: 0.5 });
++  assert.equal(store.loadState(a.account.id, 'w2'), null);
++  assert.equal(store.loadState(b.account.id, 'w1'), null);
++  store.saveStates('w1', [{ accountId: a.account.id, state: { x: 9, y: 0, z: 9, facing: 0 } }], 6);
++  assert.equal(store.loadState(a.account.id, 'w1')!.x, 9);
++  store.close();
++});
++test('store: SQL in values is stored literally and the schema is untouched', () => {
++  const store = openSqliteStore(':memory:');
++  const { account } = store.createGuest(1);
++  const evil = "x'); DROP TABLE accounts;--";
++  store.setDisplayName(account.id, evil.slice(0, 16), 2);
++  assert.equal(store.getDisplayName(account.id), evil.slice(0, 16));
++  assert.equal(store.getAccount(account.id)?.id, account.id);
++  assert.equal(store.getAccount(`' OR '1'='1`), null);
++  store.close();
++});
++test('store: constraints reject empty or overlong names and orphan rows', () => {
++  const store = openSqliteStore(':memory:');
++  const { account } = store.createGuest(1);
++  assert.throws(() => store.setDisplayName(account.id, '', 2));
++  assert.throws(() => store.setDisplayName(account.id, 'x'.repeat(17), 2));
++  assert.throws(() => store.saveStates('w', [{ accountId: 'ghost', state: { x: 0, y: 0, z: 0, facing: 0 } }], 1));
++  store.close();
++});
++test('store: purge removes only stale guests and cascades their data', () => {
++  const store = openSqliteStore(':memory:');
++  const old = store.createGuest(100).account.id;
++  const fresh = store.createGuest(100).account.id;
++  store.saveStates('w', [{ accountId: old, state: { x: 1, y: 0, z: 1, facing: 0 } }], 100);
++  store.touch(fresh, 5000);
++  assert.equal(store.purgeInactiveGuests(1000), 1);
++  assert.equal(store.getAccount(old), null);
++  assert.equal(store.getDisplayName(old), null);
++  assert.equal(store.loadState(old, 'w'), null);
++  assert.ok(store.getAccount(fresh));
++  store.close();
++});
++test('store: data survives closing and reopening the database file', () =>
++  withTempDb((path) => {
++    const first = openSqliteStore(path);
++    const { account } = first.createGuest(1);
++    first.setDisplayName(account.id, 'Ada', 2);
++    first.saveStates('w', [{ accountId: account.id, state: { x: 4, y: 0, z: 5, facing: 1 } }], 3);
++    first.setMeta('k', 'v');
++    first.close();
++    const second = openSqliteStore(path);
++    assert.equal(second.getDisplayName(account.id), 'Ada');
++    assert.deepEqual(second.loadState(account.id, 'w'), { x: 4, y: 0, z: 5, facing: 1 });
++    assert.equal(second.getMeta('k'), 'v');
++    second.close();
++  }));
++
++const id = '123e4567-e89b-42d3-a456-426614174000';
++test('sessions: round trip, and every kind of tampering is refused', () => {
++  const codec = createSessionCodec(SECRET);
++  const { token, expiresAt } = codec.issue(id, 1_000_000);
++  assert.equal(codec.verify(token, 1_000_001), id);
++  const [v, a, exp, sig] = token.split('.') as [string, string, string, string];
++  const other = '223e4567-e89b-42d3-a456-426614174000';
++  for (const forged of [
++    `${v}.${other}.${exp}.${sig}`, // Someone else's account.
++    `${v}.${a}.${Number(exp) + 999999}.${sig}`, // Extended expiry.
++    `${v}.${a}.${exp}.${sig.slice(0, -1)}A`, // Altered signature.
++    `${v}.${a}.${exp}.${sig.slice(0, 10)}`, // Truncated signature.
++    `v2.${a}.${exp}.${sig}`, `${v}.${a}.${exp}`, `${token}.extra`, '', 'garbage', '...', `${v}.not-a-uuid.${exp}.${sig}`,
++  ]) assert.equal(codec.verify(forged, 1_000_001), null, forged);
++  assert.equal(createSessionCodec('b'.repeat(32)).verify(token, 1_000_001), null, 'different secret');
++  assert.equal(codec.verify(token, expiresAt + 1000), null, 'expired');
++  assert.ok(expiresAt - 1_000_000 === SESSION_TTL_MS);
++});
++test('sessions: short secrets are refused', () => {
++  assert.throws(() => createSessionCodec('short'));
++});
++test('secret: production requires one; development generates and reuses one', () => {
++  const store = openSqliteStore(':memory:');
++  assert.throws(() => resolveSecret(undefined, store, true), /required/);
++  assert.throws(() => resolveSecret('short', store, false), /at least/);
++  assert.deepEqual(resolveSecret(SECRET, store, true), { secret: SECRET, source: 'env' });
++  const first = resolveSecret(undefined, store, false);
++  assert.equal(first.source, 'dev-database');
++  assert.equal(resolveSecret(undefined, store, false).secret, first.secret);
++  store.close();
++});
++test('keyed limiter separates keys and bounds memory', () => {
++  const l = new KeyedLimiter(2, 0, 3);
++  assert.deepEqual([l.take('a', 0), l.take('a', 0), l.take('a', 0), l.take('b', 0)], [true, true, false, true]);
++  l.take('c', 0);
++  l.take('d', 0); // Exceeds maxKeys: table is reset rather than growing.
++  assert.equal(l.take('a', 0), true);
++});
+diff --git a/apps/game-server/test/room.test.ts b/apps/game-server/test/room.test.ts
+index b46eb6d..742230f 100644
+--- a/apps/game-server/test/room.test.ts
++++ b/apps/game-server/test/room.test.ts
+@@ -2,7 +2,7 @@ import { test } from 'node:test';
+ import assert from 'node:assert/strict';
+ import { parseWorld } from '../../../packages/shared/src/world.ts';
+ import type { InputCmd } from '../../../packages/shared/src/protocol.ts';
+-import { FIXED_DT, TUNING, stepPlayer } from '../../../packages/game-core/src/movement.ts';
++import { FIXED_DT, TUNING, stepPlayer, type PlayerState } from '../../../packages/game-core/src/movement.ts';
+ import { BUDGET_CAP, MAX_QUEUE, Room, RoomManager, sanitizeName, spawnState } from '../src/room.ts';
+ import { TokenBucket } from '../src/rate-limit.ts';
+ import fixture from '../../web/content/world.dev.json' with { type: 'json' };
+@@ -12,9 +12,18 @@ const cmd = (seq: number, over: Partial<InputCmd> = {}): InputCmd => ({
+   seq, strafe: 0, forward: 1, run: true, jump: false, yaw: 0, ...over,
+ });
+ const batch = (from: number, count: number) => Array.from({ length: count }, (_, i) => cmd(from + i));
+-const room = (max = 4, grace = 1000) => new Room('r', world, max, grace);
+-const join = (r: Room, name: string | null = null, token: string | null = null) => {
+-  const out = r.join(name, token);
++
++interface Removal {
++  accountId: string;
++  state: PlayerState;
++}
++function setup(max = 4, grace = 1000) {
++  const removed: Removal[] = [];
++  const room = new Room('r', world, max, grace, (accountId, state) => removed.push({ accountId, state }));
++  return { room, removed };
++}
++const join = (r: Room, account = 'acc-a', name = 'Ada', restore = null as Parameters<Room['join']>[2]) => {
++  const out = r.join(account, name, restore);
+   assert.ok(out.ok);
+   return out;
+ };
+@@ -27,146 +36,176 @@ test('every spawn slot is free of solid blocks', () => {
+     assert.deepEqual([settled.x, settled.y, settled.z], [s.x, 0, s.z], `slot ${slot}`);
+   }
+ });
+-test('players get distinct ids, tokens and spawn points', () => {
+-  const r = room();
+-  const a = join(r);
+-  const b = join(r);
++test('different accounts get distinct ids and spawn points', () => {
++  const { room } = setup();
++  const a = join(room, 'a');
++  const b = join(room, 'b');
+   assert.notEqual(a.id, b.id);
+-  assert.notEqual(a.token, b.token);
+-  assert.match(a.token, /^[0-9a-f]{32}$/);
+-  assert.notEqual(pos(r, a.id).x, pos(r, b.id).x);
++  assert.notEqual(pos(room, a.id).x, pos(room, b.id).x);
++  assert.deepEqual([a.resumed, a.restored], [false, false]);
+ });
+ test('room refuses players beyond capacity', () => {
+-  const r = room(2);
+-  join(r);
+-  join(r);
+-  assert.deepEqual(r.join(null, null), { ok: false, code: 'room_full' });
++  const { room } = setup(2);
++  join(room, 'a');
++  join(room, 'b');
++  assert.deepEqual(room.join('c', 'C', null), { ok: false, code: 'room_full' });
+ });
+ test('names are sanitised', () => {
+   assert.equal(sanitizeName('<b>Chix</b>  dev'), 'bChixb dev');
+   assert.equal(sanitizeName('x'.repeat(40)), 'x'.repeat(16));
+   assert.equal(sanitizeName('!!!'), null);
+-  const r = room();
+-  assert.equal(pos(r, join(r, '???').id).name, 'Guest-1');
++  assert.equal(sanitizeName(null), null);
+ });
+ 
+ test('inputs are simulated at real time, not at the rate they arrive', () => {
+-  const r = room();
+-  const { id } = join(r);
+-  assert.ok(r.handleInputs(id, batch(1, 20)).ok);
+-  r.advance(FIXED_DT);
+-  assert.equal(r.ack(id), 1);
+-  r.advance(FIXED_DT * 4);
+-  assert.equal(r.ack(id), 5);
+-  const startZ = spawnState(world, 0).z;
+-  assert.ok(Math.abs(startZ - pos(r, id).z - 5 * TUNING.runSpeed * FIXED_DT) < 0.01);
++  const { room } = setup();
++  const { id } = join(room);
++  assert.ok(room.handleInputs(id, batch(1, 20)).ok);
++  room.advance(FIXED_DT);
++  assert.equal(room.ack(id), 1);
++  room.advance(FIXED_DT * 4);
++  assert.equal(room.ack(id), 5);
++  assert.ok(Math.abs(spawnState(world, 0).z - pos(room, id).z - 5 * TUNING.runSpeed * FIXED_DT) < 0.01);
+ });
+ test('a burst of inputs cannot beat real time', () => {
+-  const r = room();
+-  const { id } = join(r);
++  const { room } = setup();
++  const { id } = join(room);
+   let next = 1;
+   for (let i = 0; i < 5; i++) {
+-    r.handleInputs(id, batch(next, 20));
++    room.handleInputs(id, batch(next, 20));
+     next += 20;
+   }
+-  r.advance(0.1); // far fewer than the 100 sent inputs are allowed to run
+-  const moved = spawnState(world, 0).z - pos(r, id).z;
++  room.advance(0.1);
++  const moved = spawnState(world, 0).z - pos(room, id).z;
+   assert.ok(moved <= TUNING.runSpeed * (0.1 + FIXED_DT), `moved ${moved}`);
+ });
+ test('idle time cannot be banked beyond the cap', () => {
+-  const r = room();
+-  const { id } = join(r);
+-  for (let i = 0; i < 100; i++) r.advance(0.1); // ten idle seconds
+-  r.handleInputs(id, batch(1, 20));
+-  r.advance(0.001);
+-  const moved = spawnState(world, 0).z - pos(r, id).z;
++  const { room } = setup();
++  const { id } = join(room);
++  for (let i = 0; i < 100; i++) room.advance(0.1);
++  room.handleInputs(id, batch(1, 20));
++  room.advance(0.001);
++  const moved = spawnState(world, 0).z - pos(room, id).z;
+   assert.ok(moved <= TUNING.runSpeed * (BUDGET_CAP + FIXED_DT), `moved ${moved}`);
+ });
+ test('queue is capped and sequence numbers stay consistent', () => {
+-  const r = room();
+-  const { id } = join(r);
+-  const out = r.handleInputs(id, batch(1, 20));
+-  assert.ok(out.ok);
+-  const more = r.handleInputs(id, batch(21, 20));
+-  assert.deepEqual(more, { ok: true, dropped: 20 + 20 - MAX_QUEUE });
+-  assert.equal(r.handleInputs(id, [cmd(41)]).ok, true);
++  const { room } = setup();
++  const { id } = join(room);
++  assert.ok(room.handleInputs(id, batch(1, 20)).ok);
++  assert.deepEqual(room.handleInputs(id, batch(21, 20)), { ok: true, dropped: 20 + 20 - MAX_QUEUE });
++  assert.equal(room.handleInputs(id, [cmd(41)]).ok, true);
+ });
+ test('repeated, out-of-order or non-increasing sequences are rejected whole', () => {
+-  const r = room();
+-  const { id } = join(r);
+-  assert.ok(r.handleInputs(id, batch(1, 3)).ok);
+-  assert.equal(r.handleInputs(id, [cmd(3)]).ok, false);
+-  assert.equal(r.handleInputs(id, [cmd(2), cmd(5)]).ok, false);
+-  assert.equal(r.handleInputs(id, [cmd(5), cmd(4)]).ok, false);
+-  assert.equal(r.handleInputs(id, [cmd(4), cmd(5)]).ok, true);
++  const { room } = setup();
++  const { id } = join(room);
++  assert.ok(room.handleInputs(id, batch(1, 3)).ok);
++  assert.equal(room.handleInputs(id, [cmd(3)]).ok, false);
++  assert.equal(room.handleInputs(id, [cmd(2), cmd(5)]).ok, false);
++  assert.equal(room.handleInputs(id, [cmd(5), cmd(4)]).ok, false);
++  assert.equal(room.handleInputs(id, [cmd(4), cmd(5)]).ok, true);
+ });
+ test('unknown or disconnected players cannot send inputs', () => {
+-  const r = room();
+-  assert.equal(r.handleInputs(99, [cmd(1)]).ok, false);
+-  const { id } = join(r);
+-  r.detach(id, 0);
+-  assert.equal(r.handleInputs(id, [cmd(1)]).ok, false);
++  const { room } = setup();
++  assert.equal(room.handleInputs(99, [cmd(1)]).ok, false);
++  const { id } = join(room);
++  room.detach(id, 0);
++  assert.equal(room.handleInputs(id, [cmd(1)]).ok, false);
+ });
+ 
+-test('disconnect hides the player, keeps their place, and resume restores it', () => {
+-  const r = room();
+-  const a = join(r);
+-  const b = join(r);
+-  r.handleInputs(a.id, batch(1, 10));
+-  for (let i = 0; i < 10; i++) r.advance(FIXED_DT);
+-  const before = pos(r, a.id);
+-  r.detach(a.id, 100);
+-  assert.deepEqual(r.snapshotPlayers().map((p) => p.id), [b.id]);
+-  for (let i = 0; i < 30; i++) r.advance(FIXED_DT);
+-  assert.deepEqual(pos(r, a.id), before);
+-  const back = join(r, null, a.token);
+-  assert.equal(back.resumed, true);
+-  assert.equal(back.id, a.id);
+-  assert.equal(r.ack(a.id), 0);
+-  assert.ok(r.handleInputs(a.id, [cmd(1)]).ok); // numbering restarts
+-  assert.equal(r.snapshotPlayers().length, 2);
+-});
+-test('grace period expiry removes the player; the old token then gives a fresh player', () => {
+-  const r = room(4, 1000);
+-  const a = join(r);
+-  r.detach(a.id, 0);
+-  assert.deepEqual(r.sweep(999), []);
+-  assert.deepEqual(r.sweep(1000), [a.id]);
+-  const again = join(r, null, a.token);
++test('disconnect hides the player, keeps their place, and rejoining resumes it', () => {
++  const { room } = setup();
++  const a = join(room, 'a');
++  const b = join(room, 'b');
++  room.handleInputs(a.id, batch(1, 10));
++  for (let i = 0; i < 10; i++) room.advance(FIXED_DT);
++  const before = pos(room, a.id);
++  const left = room.detach(a.id, 100);
++  assert.equal(left?.accountId, 'a');
++  assert.deepEqual(room.snapshotPlayers().map((p) => p.id), [b.id]);
++  for (let i = 0; i < 30; i++) room.advance(FIXED_DT);
++  assert.deepEqual(pos(room, a.id), before);
++  const back = join(room, 'a');
++  assert.deepEqual([back.resumed, back.id], [true, a.id]);
++  assert.equal(room.ack(a.id), 0);
++  assert.ok(room.handleInputs(a.id, [cmd(1)]).ok);
++  assert.equal(room.snapshotPlayers().length, 2);
++});
++test('grace period expiry removes the player, reports their final state, and a later join is fresh', () => {
++  const { room, removed } = setup(4, 1000);
++  const a = join(room, 'a');
++  const finalState = room.detach(a.id, 0)!.state;
++  assert.deepEqual(room.sweep(999), []);
++  assert.deepEqual(removed, []);
++  assert.deepEqual(room.sweep(1000), [a.id]);
++  assert.deepEqual(removed, [{ accountId: 'a', state: finalState }]);
++  const again = join(room, 'a');
+   assert.equal(again.resumed, false);
+-  assert.notEqual(again.token, a.token);
+ });
+-test('a wrong token never resumes someone else', () => {
+-  const r = room();
+-  const a = join(r);
+-  r.detach(a.id, 0);
+-  const forged = join(r, null, 'f'.repeat(32));
+-  assert.equal(forged.resumed, false);
+-  assert.notEqual(forged.id, a.id);
++test('removeAccount removes immediately and reports state; unknown accounts are ignored', () => {
++  const { room, removed } = setup();
++  join(room, 'a');
++  assert.equal(room.removeAccount('a'), true);
++  assert.equal(removed.length, 1);
++  assert.equal(room.size, 0);
++  assert.equal(room.removeAccount('a'), false);
++});
++test('entries includes disconnected players so they are saved too', () => {
++  const { room } = setup();
++  const a = join(room, 'a');
++  join(room, 'b');
++  room.detach(a.id, 0);
++  assert.deepEqual(room.entries().map((e) => e.accountId).sort(), ['a', 'b']);
++});
++
++test('a valid saved position is restored; resuming ignores it', () => {
++  const { room } = setup();
++  const saved = { x: 5, y: 0, z: 5, facing: 1.5 };
++  const a = join(room, 'a', 'Ada', saved);
++  assert.equal(a.restored, true);
++  assert.deepEqual([pos(room, a.id).x, pos(room, a.id).z, pos(room, a.id).facing], [5, 5, 1.5]);
++  const again = join(room, 'a', 'Ada', { x: -9, y: 0, z: -9, facing: 0 });
++  assert.deepEqual([again.resumed, again.restored, pos(room, a.id).x], [true, false, 5]);
++});
++test('an invalid saved position falls back to a spawn point', () => {
++  const { room } = setup();
++  const solid = world.blocks.find((b) => b.solid && b.base === 0)!;
++  for (const bad of [
++    { x: solid.x, y: 0, z: solid.z, facing: 0 }, // Inside a building.
++    { x: 500, y: 0, z: 0, facing: 0 }, // Outside the world.
++    { x: Number.NaN, y: 0, z: 0, facing: 0 },
++    { x: 0, y: -5, z: 0, facing: 0 },
++  ]) {
++    const { room: r } = setup();
++    const out = join(r, 'a', 'Ada', bad);
++    assert.equal(out.restored, false, JSON.stringify(bad));
++    assert.deepEqual([pos(r, out.id).x, pos(r, out.id).z], [spawnState(world, 0).x, spawnState(world, 0).z]);
++  }
++  assert.ok(room);
+ });
+ 
+-test('rooms are isolated and tokens do not cross rooms', () => {
++test('rooms are isolated, even for the same account', () => {
+   const m = new RoomManager(world, { maxRooms: 2, maxPlayersPerRoom: 2, graceMs: 1000 });
+-  const a = m.join('alpha', null, null);
+-  assert.ok(a.ok);
+-  const b = m.join('beta', null, a.token);
+-  assert.ok(b.ok);
++  const a = m.join('alpha', 'acc', 'Ada', null);
++  const b = m.join('beta', 'acc', 'Ada', null);
++  assert.ok(a.ok && b.ok);
+   assert.equal(b.resumed, false);
+   a.room.handleInputs(a.id, batch(1, 5));
+   m.advance(FIXED_DT);
+   assert.equal(b.room.ack(b.id), 0);
+-  assert.deepEqual(b.room.snapshotPlayers().map((p) => p.id), [b.id]);
+-  assert.equal(m.join('gamma', null, null).ok, false);
++  assert.equal(m.join('gamma', 'x', 'X', null).ok, false);
++  assert.equal(m.entries().length, 2);
+ });
+-test('empty rooms are discarded and a full room is not left behind', () => {
+-  const m = new RoomManager(world, { maxRooms: 1, maxPlayersPerRoom: 1, graceMs: 10 });
+-  const a = m.join('alpha', null, null);
++test('empty rooms are discarded, removals are reported, and a full room is not left behind', () => {
++  const removals: string[] = [];
++  const m = new RoomManager(world, { maxRooms: 1, maxPlayersPerRoom: 1, graceMs: 10, onRemove: (id) => removals.push(id) });
++  const a = m.join('alpha', 'a', 'Ada', null);
+   assert.ok(a.ok);
+-  assert.deepEqual(m.join('alpha', null, null), { ok: false, code: 'room_full' });
++  assert.deepEqual(m.join('alpha', 'b', 'Bo', null), { ok: false, code: 'room_full' });
+   a.room.detach(a.id, 0);
+   m.sweep(100);
+   assert.equal(m.roomCount, 0);
+-  assert.ok(m.join('beta', null, null).ok);
++  assert.deepEqual(removals, ['a']);
++  assert.ok(m.join('beta', 'c', 'Cy', null).ok);
+ });
+ 
+ test('token bucket allows a burst, then refills over time', () => {
+diff --git a/apps/game-server/test/server.test.ts b/apps/game-server/test/server.test.ts
+index 02cd290..af48913 100644
+--- a/apps/game-server/test/server.test.ts
++++ b/apps/game-server/test/server.test.ts
+@@ -1,8 +1,10 @@
+ import { test, after } from 'node:test';
+ import assert from 'node:assert/strict';
++import { request } from 'node:http';
+ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+ import { tmpdir } from 'node:os';
+ import { join } from 'node:path';
++import { DatabaseSync } from 'node:sqlite';
+ import { WebSocket } from 'ws';
+ import { parseWorld } from '../../../packages/shared/src/world.ts';
+ import {
+@@ -11,23 +13,44 @@ import {
+ import { TUNING } from '../../../packages/game-core/src/movement.ts';
+ import { MAX_STRIKES, startGameServer, type GameServer, type ServerOptions } from '../src/server.ts';
+ import { spawnState } from '../src/room.ts';
++import { SESSION_TTL_MS, createSessionCodec, resolveSecret, type SessionCodec } from '../src/session.ts';
++import { openSqliteStore } from '../src/sqlite-store.ts';
++import type { Store } from '../src/store.ts';
+ import fixture from '../../web/content/world.dev.json' with { type: 'json' };
+ 
+ const world = parseWorld(fixture);
+ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
++const SECRET = 's'.repeat(40);
+ const dir = await mkdtemp(join(tmpdir(), 'genz-'));
+ const htmlPath = join(dir, 'index.html');
+ await writeFile(htmlPath, '<!doctype html><title>test</title>');
+ after(() => rm(dir, { recursive: true, force: true }));
+ 
+-async function withServer(fn: (s: GameServer) => Promise<void>, over: Partial<ServerOptions> = {}) {
++interface Ctx {
++  server: GameServer;
++  store: Store;
++  sessions: SessionCodec;
++  /** Makes an account directly, bypassing the HTTP endpoint and its rate limit. */
++  account(): { id: string; session: string };
++}
++async function withServer(fn: (c: Ctx) => Promise<void>, over: Partial<ServerOptions> = {}) {
++  const store = openSqliteStore(':memory:');
++  const sessions = createSessionCodec(SECRET);
+   const server = await startGameServer({
+-    world, htmlPath, helloTimeoutMs: 400, graceMs: 400, sweepMs: 50, maxPlayersPerRoom: 4, ...over,
++    world, worldId: 'test', store, sessions, htmlPath, helloTimeoutMs: 400, graceMs: 400, sweepMs: 50,
++    maxPlayersPerRoom: 4, ...over,
+   });
+   try {
+-    await fn(server);
++    await fn({
++      server, store, sessions,
++      account() {
++        const { account } = store.createGuest(Date.now());
++        return { id: account.id, session: sessions.issue(account.id, Date.now()).token };
++      },
++    });
+   } finally {
+     await server.close();
++    store.close();
+   }
+ }
+ 
+@@ -51,11 +74,17 @@ class Client {
+       ws.on('error', reject);
+     });
+   }
++  /** Connect and say hello in one go. */
++  static async join(port: number, session: string, over: Record<string, unknown> = {}): Promise<{ c: Client; w: WelcomeMessage }> {
++    const c = await Client.connect(port);
++    c.hello(session, over);
++    return { c, w: await c.welcome() };
++  }
+   send(msg: unknown) {
+     this.ws.send(JSON.stringify(msg));
+   }
+-  hello(over: Record<string, unknown> = {}) {
+-    this.send({ t: 'hello', v: PROTOCOL_VERSION, room: 'main', ...over });
++  hello(session: string, over: Record<string, unknown> = {}) {
++    this.send({ t: 'hello', v: PROTOCOL_VERSION, room: 'main', session, ...over });
+   }
+   async until<T>(pick: (m: ServerMessage) => T | false | undefined, ms = 3000): Promise<T> {
+     const end = Date.now() + ms;
+@@ -93,18 +122,25 @@ class Client {
+ const inputs = (from: number, count: number, over: Partial<InputCmd> = {}): InputCmd[] =>
+   Array.from({ length: count }, (_, i) => ({ seq: from + i, strafe: 0, forward: 1, run: false, jump: false, yaw: 0, ...over }));
+ 
+-test('two clients join, see each other, and one sees the other move', () =>
+-  withServer(async (s) => {
+-    const a = await Client.connect(s.port);
+-    a.hello({ name: 'Ada' });
+-    const wa = await a.welcome();
++function http(port: number, method: string, path: string, headers: Record<string, string> = {}): Promise<{ status: number; body: string }> {
++  return new Promise((resolve, reject) => {
++    const req = request({ host: '127.0.0.1', port, method, path, headers }, (res) => {
++      let body = '';
++      res.on('data', (d: Buffer) => (body += d.toString('utf8')));
++      res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
++    });
++    req.on('error', reject);
++    req.end();
++  });
++}
++
++test('two authenticated clients join, see each other, and one sees the other move', () =>
++  withServer(async ({ server, account }) => {
++    const { c: a, w: wa } = await Client.join(server.port, account().session, { name: 'Ada' });
+     assert.equal(wa.players.length, 1);
+-    const b = await Client.connect(s.port);
+-    b.hello({ name: 'Bayo' });
+-    const wb = await b.welcome();
++    const { c: b, w: wb } = await Client.join(server.port, account().session, { name: 'Bayo' });
+     assert.equal(wb.players.length, 2);
+     await a.until((m) => m.t === 'snap' && m.players.length === 2);
+-
+     const startZ = spawnState(world, 0).z;
+     a.send({ t: 'input', inputs: inputs(1, 20) });
+     await b.until((m) => m.t === 'snap' && (m.players.find((p) => p.id === wa.id)?.z ?? startZ) < startZ - 1);
+@@ -113,11 +149,51 @@ test('two clients join, see each other, and one sees the other move', () =>
+     assert.deepEqual([a.invalid, b.invalid], [[], []]);
+   }));
+ 
++test('joining requires a valid session: forged, expired, unknown, malformed and missing are all refused', () =>
++  withServer(async ({ server, store, sessions, account }) => {
++    const good = account();
++    const stranger = createSessionCodec('x'.repeat(40)).issue(good.id, Date.now()).token; // Signed with another secret.
++    const expired = sessions.issue(good.id, Date.now() - SESSION_TTL_MS - 60_000).token;
++    const unknown = sessions.issue('123e4567-e89b-42d3-a456-426614174000', Date.now()).token; // No such account.
++    const tampered = good.session.replace(good.id, '223e4567-e89b-42d3-a456-426614174000');
++    for (const [label, session] of [['forged', stranger], ['expired', expired], ['unknown', unknown], ['tampered', tampered], ['junk', 'v1.junk.1.x']] as const) {
++      const c = await Client.connect(server.port);
++      c.hello(session);
++      await c.errorCode('unauthorized');
++      assert.equal(await c.closed(), 1008, label);
++      assert.equal(c.msgs.some((m) => m.t === 'welcome'), false, label);
++    }
++    const none = await Client.connect(server.port);
++    none.send({ t: 'hello', v: PROTOCOL_VERSION, room: 'main' }); // No session field at all.
++    await none.errorCode('bad_message');
++    assert.equal(server.rooms.playerCount, 0);
++    assert.equal(store.countAccounts(), 1);
++  }));
++
++test('a suspended account cannot join', async () => {
++  const path = join(dir, 'suspend.sqlite');
++  const store = openSqliteStore(path);
++  const sessions = createSessionCodec(SECRET);
++  const server = await startGameServer({ world, worldId: 'test', store, sessions, htmlPath, helloTimeoutMs: 400 });
++  try {
++    const { account } = store.createGuest(Date.now());
++    const session = sessions.issue(account.id, Date.now()).token;
++    const raw = new DatabaseSync(path); // Stand-in for future moderation tooling.
++    raw.prepare("UPDATE accounts SET status = 'suspended' WHERE id = ?").run(account.id);
++    raw.close();
++    const c = await Client.connect(server.port);
++    c.hello(session);
++    await c.errorCode('unauthorized');
++    assert.equal(server.rooms.playerCount, 0);
++  } finally {
++    await server.close();
++    store.close();
++  }
++});
++
+ test('malformed and out-of-range input is rejected and does not move the player', () =>
+-  withServer(async (s) => {
+-    const c = await Client.connect(s.port);
+-    c.hello();
+-    const w = await c.welcome();
++  withServer(async ({ server, account }) => {
++    const { c, w } = await Client.join(server.port, account().session);
+     const before = { ...(await c.until((m) => m.t === 'snap' && m.players[0])) };
+     c.ws.send('not json');
+     await c.errorCode('bad_message');
+@@ -131,31 +207,24 @@ test('malformed and out-of-range input is rejected and does not move the player'
+   }));
+ 
+ test('repeated sequence numbers are rejected', () =>
+-  withServer(async (s) => {
+-    const c = await Client.connect(s.port);
+-    c.hello();
+-    await c.welcome();
++  withServer(async ({ server, account }) => {
++    const { c } = await Client.join(server.port, account().session);
+     c.send({ t: 'input', inputs: inputs(1, 3) });
+     c.send({ t: 'input', inputs: inputs(2, 1) });
+-    const err = await c.errorCode('bad_message');
+-    assert.match(err.message, /sequence/);
++    assert.match((await c.errorCode('bad_message')).message, /sequence/);
+   }));
+ 
+ test('persistent violations get the connection closed', () =>
+-  withServer(async (s) => {
+-    const c = await Client.connect(s.port);
+-    c.hello();
+-    await c.welcome();
++  withServer(async ({ server, account }) => {
++    const { c } = await Client.join(server.port, account().session);
+     for (let i = 0; i < MAX_STRIKES + 2; i++) c.ws.send('garbage');
+     assert.equal(await c.closed(), 1008);
+     await c.errorCode('kicked');
+   }));
+ 
+ test('flooding inputs cannot make a player outrun real time', () =>
+-  withServer(async (s) => {
+-    const c = await Client.connect(s.port);
+-    c.hello();
+-    const w = await c.welcome();
++  withServer(async ({ server, account }) => {
++    const { c, w } = await Client.join(server.port, account().session);
+     const startZ = spawnState(world, 0).z;
+     const t0 = Date.now();
+     let seq = 1;
+@@ -171,173 +240,266 @@ test('flooding inputs cannot make a player outrun real time', () =>
+   }));
+ 
+ test('message flood is rate limited', () =>
+-  withServer(async (s) => {
+-    const c = await Client.connect(s.port);
+-    c.hello();
+-    await c.welcome();
++  withServer(async ({ server, account }) => {
++    const { c } = await Client.join(server.port, account().session);
+     for (let i = 0; i < 300; i++) c.send({ t: 'input', inputs: inputs(1000 + i, 1) });
+     await c.errorCode('rate_limited');
+     assert.equal(await c.closed(), 1008);
+   }));
+ 
+ test('oversized messages are refused', () =>
+-  withServer(async (s) => {
+-    const c = await Client.connect(s.port);
++  withServer(async ({ server }) => {
++    const c = await Client.connect(server.port);
+     c.ws.send('x'.repeat(5000));
+     assert.equal(await c.closed(), 1009);
+   }));
+ 
+ test('input before hello is refused, and silence is timed out', () =>
+-  withServer(async (s) => {
+-    const early = await Client.connect(s.port);
++  withServer(async ({ server }) => {
++    const early = await Client.connect(server.port);
+     early.send({ t: 'input', inputs: inputs(1, 1) });
+     await early.errorCode('not_joined');
+-    const silent = await Client.connect(s.port);
++    const silent = await Client.connect(server.port);
+     await silent.errorCode('timeout');
+     assert.equal(await silent.closed(), 1008);
+   }));
+ 
+ test('wrong protocol version is refused', () =>
+-  withServer(async (s) => {
+-    const c = await Client.connect(s.port);
+-    c.hello({ v: PROTOCOL_VERSION + 1 });
++  withServer(async ({ server, account }) => {
++    const c = await Client.connect(server.port);
++    c.hello(account().session, { v: PROTOCOL_VERSION - 1 });
+     await c.errorCode('bad_version');
+   }));
+ 
+-test('reconnecting with the token restores identity and position; others see them vanish and return', () =>
+-  withServer(async (s) => {
+-    const a = await Client.connect(s.port);
+-    a.hello({ name: 'Ada' });
+-    const wa = await a.welcome();
+-    const b = await Client.connect(s.port);
+-    b.hello();
+-    await b.welcome();
++test('reconnecting within the grace period resumes the same player; others see them vanish and return', () =>
++  withServer(async ({ server, account }) => {
++    const acc = account();
++    const { c: a, w: wa } = await Client.join(server.port, acc.session, { name: 'Ada' });
++    const { c: b } = await Client.join(server.port, account().session);
+     a.send({ t: 'input', inputs: inputs(1, 15) });
+     await a.until((m) => m.t === 'snap' && m.ack === 15);
+     const last = a.me(wa.id)!;
+     a.ws.terminate();
+     await b.until((m) => m.t === 'snap' && m.players.length === 1);
+-
+-    const again = await Client.connect(s.port);
+-    again.hello({ token: wa.token });
+-    const w2 = await again.welcome();
+-    assert.equal(w2.resumed, true);
+-    assert.equal(w2.id, wa.id);
++    const { c: again, w: w2 } = await Client.join(server.port, acc.session);
++    assert.deepEqual([w2.resumed, w2.restored, w2.id], [true, false, wa.id]);
+     assert.deepEqual([w2.you.x, w2.you.z], [last.x, last.z]);
+     await b.until((m) => m.t === 'snap' && m.players.length === 2);
+-    again.send({ t: 'input', inputs: inputs(1, 1) }); // numbering restarts at 1
++    again.send({ t: 'input', inputs: inputs(1, 1) }); // Numbering restarts at 1.
+     await again.until((m) => m.t === 'snap' && m.ack === 1);
+   }));
+ 
+-test('after the grace period the token no longer resumes anything', () =>
+-  withServer(async (s) => {
+-    const a = await Client.connect(s.port);
+-    a.hello();
+-    const wa = await a.welcome();
++test('after the grace period the position is restored from the saved profile', () =>
++  withServer(async ({ server, store, account }) => {
++    const acc = account();
++    const { c: a, w: wa } = await Client.join(server.port, acc.session);
++    a.send({ t: 'input', inputs: inputs(1, 20) });
++    await a.until((m) => m.t === 'snap' && m.ack === 20);
++    const last = a.me(wa.id)!;
+     a.ws.terminate();
+-    await sleep(700);
+-    const again = await Client.connect(s.port);
+-    again.hello({ token: wa.token });
+-    assert.equal((await again.welcome()).resumed, false);
++    await sleep(700); // Grace is 400 ms and sweeping runs every 50 ms.
++    assert.equal(server.rooms.playerCount, 0);
++    assert.ok(Math.abs(store.loadState(acc.id, 'test')!.z - last.z) < 0.001);
++    const { w } = await Client.join(server.port, acc.session);
++    assert.deepEqual([w.resumed, w.restored], [false, true]);
++    assert.ok(Math.abs(w.you.z - last.z) < 0.001 && Math.abs(w.you.x - last.x) < 0.001);
+   }));
+ 
+-test('a second connection with the same token replaces the first', () =>
+-  withServer(async (s) => {
+-    const first = await Client.connect(s.port);
+-    first.hello();
+-    const w = await first.welcome();
+-    const second = await Client.connect(s.port);
+-    second.hello({ token: w.token });
+-    assert.equal((await second.welcome()).resumed, true);
++test('a second connection for the same account replaces the first and keeps the player', () =>
++  withServer(async ({ server, account }) => {
++    const acc = account();
++    const { c: first, w } = await Client.join(server.port, acc.session);
++    const { w: w2 } = await Client.join(server.port, acc.session);
++    assert.deepEqual([w2.resumed, w2.id], [true, w.id]);
+     await first.errorCode('replaced');
+     await first.closed();
+     await sleep(100);
+-    assert.equal(s.rooms.get('main')?.snapshotPlayers().length, 1); // still present: not detached by the old socket
++    assert.equal(server.rooms.get('main')?.snapshotPlayers().length, 1);
++  }));
++
++test('joining another room with the same account moves the player there, at their saved position', () =>
++  withServer(async ({ server, account }) => {
++    const acc = account();
++    const { c: a, w: wa } = await Client.join(server.port, acc.session, { room: 'alpha' });
++    a.send({ t: 'input', inputs: inputs(1, 20) });
++    await a.until((m) => m.t === 'snap' && m.ack === 20);
++    const last = a.me(wa.id)!;
++    const { w: wb } = await Client.join(server.port, acc.session, { room: 'beta' });
++    await a.errorCode('replaced');
++    assert.equal(server.rooms.get('alpha')?.snapshotPlayers().length ?? 0, 0);
++    assert.equal(wb.restored, true);
++    assert.ok(Math.abs(wb.you.z - last.z) < 0.001);
++    assert.equal(server.rooms.playerCount, 1);
+   }));
+ 
+-test('rooms are isolated and tokens do not cross rooms', () =>
+-  withServer(async (s) => {
+-    const a = await Client.connect(s.port);
+-    a.hello({ room: 'alpha' });
+-    const wa = await a.welcome();
+-    const b = await Client.connect(s.port);
+-    b.hello({ room: 'beta', token: wa.token });
+-    const wb = await b.welcome();
+-    assert.equal(wb.resumed, false);
++test('rooms are isolated', () =>
++  withServer(async ({ server, account }) => {
++    const { c: a, w: wa } = await Client.join(server.port, account().session, { room: 'alpha' });
++    const { c: b, w: wb } = await Client.join(server.port, account().session, { room: 'beta' });
+     a.send({ t: 'input', inputs: inputs(1, 10) });
+     await a.until((m) => m.t === 'snap' && m.ack === 10);
+     const lastB = [...b.msgs].reverse().find((m) => m.t === 'snap');
+     assert.ok(lastB && lastB.t === 'snap');
+     assert.deepEqual(lastB.players.map((p) => p.id), [wb.id]);
+     assert.equal(lastB.ack, 0);
+-    // Same id and spawn slot in both rooms: only A's player may have moved.
+     assert.ok(a.me(wa.id)!.z < spawnState(world, 0).z - 0.5);
+     assert.equal(b.me(wb.id)!.z, spawnState(world, 0).z);
+   }));
+ 
+ test('a full room turns players away', () =>
+-  withServer(async (s) => {
+-    const a = await Client.connect(s.port);
+-    a.hello();
+-    await a.welcome();
+-    const b = await Client.connect(s.port);
+-    b.hello();
+-    await b.welcome();
+-    const c = await Client.connect(s.port);
+-    c.hello();
++  withServer(async ({ server, account }) => {
++    await Client.join(server.port, account().session);
++    await Client.join(server.port, account().session);
++    const c = await Client.connect(server.port);
++    c.hello(account().session);
+     await c.errorCode('room_full');
+     assert.equal(await c.closed(), 1008);
+   }, { maxPlayersPerRoom: 2 }));
+ 
++test('display names: a requested name is sanitised and saved; hostile input is neutralised', () =>
++  withServer(async ({ server, store, account }) => {
++    const acc = account();
++    const { w } = await Client.join(server.port, acc.session, { name: '<script>alert(1)</script>Ada' });
++    assert.match(w.you.name, /^[A-Za-z0-9 _-]{1,16}$/);
++    assert.equal(store.getDisplayName(acc.id), w.you.name);
++    const quiet = await Client.join(server.port, acc.session); // No name sent: the saved one stays.
++    assert.equal(quiet.w.you.name, w.you.name);
++  }));
++
+ test('cross-site WebSocket origins are refused; same-site and non-browser clients are allowed', () =>
+-  withServer(async (s) => {
+-    await assert.rejects(Client.connect(s.port, 'https://evil.example'));
+-    const same = await Client.connect(s.port, `http://127.0.0.1:${s.port}`);
+-    same.hello();
++  withServer(async ({ server, account }) => {
++    await assert.rejects(Client.connect(server.port, 'https://evil.example'));
++    const same = await Client.connect(server.port, `http://127.0.0.1:${server.port}`);
++    same.hello(account().session);
+     await same.welcome();
+-    const bare = await Client.connect(s.port);
+-    bare.hello();
+-    await bare.welcome();
+     await assert.rejects(new Promise((resolve, reject) => {
+-      const ws = new WebSocket(`ws://127.0.0.1:${s.port}/elsewhere`);
++      const ws = new WebSocket(`ws://127.0.0.1:${server.port}/elsewhere`);
+       ws.on('open', () => resolve(undefined));
+       ws.on('error', reject);
+     }));
+   }));
+ 
+ test('an explicitly allowed origin is accepted', () =>
+-  withServer(async (s) => {
+-    const c = await Client.connect(s.port, 'https://play.example');
+-    c.hello();
++  withServer(async ({ server, account }) => {
++    const c = await Client.connect(server.port, 'https://play.example');
++    c.hello(account().session);
+     await c.welcome();
+   }, { allowedOrigins: ['https://play.example'] }));
+ 
+-test('http: serves the client with security headers; other routes and methods are refused', () =>
+-  withServer(async (s) => {
+-    const base = `http://127.0.0.1:${s.port}`;
+-    const page = await fetch(`${base}/`);
++test('http: client page, security headers, health, and refused routes and methods', () =>
++  withServer(async ({ server }) => {
++    const page = await fetch(`http://127.0.0.1:${server.port}/`);
+     assert.equal(page.status, 200);
+     assert.equal(page.headers.get('x-content-type-options'), 'nosniff');
+     assert.match(await page.text(), /<title>test<\/title>/);
+-    assert.equal((await fetch(`${base}/secret`)).status, 404);
+-    assert.equal((await fetch(`${base}/`, { method: 'POST' })).status, 405);
+-    const health = (await (await fetch(`${base}/healthz`)).json()) as { ok: boolean; players: number };
+-    assert.deepEqual([health.ok, health.players], [true, 0]);
++    assert.equal((await http(server.port, 'GET', '/secret')).status, 404);
++    assert.equal((await http(server.port, 'POST', '/')).status, 405);
++    assert.deepEqual(JSON.parse((await http(server.port, 'GET', '/healthz')).body), { ok: true, rooms: 0, players: 0 });
+   }));
+ 
+ test('http: missing client build gives a clear 503', () =>
+-  withServer(async (s) => {
+-    assert.equal((await fetch(`http://127.0.0.1:${s.port}/`)).status, 503);
++  withServer(async ({ server }) => {
++    assert.equal((await http(server.port, 'GET', '/')).status, 503);
+   }, { htmlPath: join(dir, 'missing.html') }));
+ 
++test('guest endpoint: issues a working session, refuses wrong methods and foreign origins', () =>
++  withServer(async ({ server, store, sessions }) => {
++    const res = await http(server.port, 'POST', '/api/guest');
++    assert.equal(res.status, 201);
++    const body = JSON.parse(res.body) as { session: string; expiresAt: number };
++    const id = sessions.verify(body.session, Date.now());
++    assert.ok(id && store.getAccount(id));
++    assert.ok(body.expiresAt > Date.now());
++    const { c, w } = await Client.join(server.port, body.session);
++    assert.ok(w.id > 0);
++    c.ws.close();
++    assert.equal((await http(server.port, 'GET', '/api/guest')).status, 405);
++    assert.equal((await http(server.port, 'POST', '/api/guest', { origin: 'https://evil.example' })).status, 403);
++    assert.equal(store.countAccounts(), 1);
++  }));
++
++test('guest endpoint: per-address rate limit and a hard account cap', async () => {
++  await withServer(async ({ server, store }) => {
++    const statuses: number[] = [];
++    for (let i = 0; i < 5; i++) statuses.push((await http(server.port, 'POST', '/api/guest')).status);
++    assert.deepEqual(statuses, [201, 201, 201, 429, 429]);
++    assert.equal(store.countAccounts(), 3);
++  }, { guestBurst: 3, guestPerMinute: 1 });
++  await withServer(async ({ server }) => {
++    assert.equal((await http(server.port, 'POST', '/api/guest')).status, 201);
++    assert.equal((await http(server.port, 'POST', '/api/guest')).status, 503);
++  }, { maxAccounts: 1 });
++});
++
+ test('dropConnections simulates a network failure and players can resume', () =>
+-  withServer(async (s) => {
+-    const a = await Client.connect(s.port);
+-    a.hello();
+-    const w = await a.welcome();
+-    s.dropConnections();
+-    await a.closed();
+-    const again = await Client.connect(s.port);
+-    again.hello({ token: w.token });
+-    assert.equal((await again.welcome()).id, w.id);
++  withServer(async ({ server, account }) => {
++    const acc = account();
++    const { c, w } = await Client.join(server.port, acc.session);
++    server.dropConnections();
++    await c.closed();
++    const again = await Client.join(server.port, acc.session);
++    assert.equal(again.w.id, w.id);
+   }));
++
++test('autosave writes positions to the database while players are still connected', () =>
++  withServer(async ({ server, store, account }) => {
++    const acc = account();
++    const { c, w } = await Client.join(server.port, acc.session);
++    c.send({ t: 'input', inputs: inputs(1, 20) });
++    await c.until((m) => m.t === 'snap' && m.ack === 20);
++    await sleep(300);
++    const saved = store.loadState(acc.id, 'test');
++    assert.ok(saved && Math.abs(saved.z - c.me(w.id)!.z) < 0.01, JSON.stringify(saved));
++  }, { autosaveMs: 100 }));
++
++test('session tokens never appear in logs', () => {
++  const lines: string[] = [];
++  return withServer(async ({ server, account }) => {
++    const acc = account();
++    await Client.join(server.port, acc.session, { name: 'Ada' });
++    const bad = await Client.connect(server.port);
++    bad.hello(`${acc.session}x`);
++    await bad.errorCode('unauthorized');
++    await http(server.port, 'POST', '/api/guest');
++    assert.ok(lines.length > 0);
++    assert.equal(lines.join('\n').includes(acc.session.split('.')[3]!), false);
++    assert.equal(lines.join('\n').includes(acc.id), false);
++  }, { log: (event, data) => lines.push(JSON.stringify({ event, ...data })) });
++});
++
++test('restart: profile name, position and session all survive; a different secret invalidates sessions', async () => {
++  const path = join(dir, 'restart.sqlite');
++  const boot = async () => {
++    const store = openSqliteStore(path);
++    const { secret } = resolveSecret(undefined, store, false);
++    const sessions = createSessionCodec(secret);
++    const server = await startGameServer({ world, worldId: 'test', store, sessions, htmlPath, helloTimeoutMs: 400, autosaveMs: 60_000 });
++    return { store, sessions, server, secret };
++  };
++
++  const first = await boot();
++  const guest = JSON.parse((await http(first.server.port, 'POST', '/api/guest')).body) as { session: string };
++  const { c, w } = await Client.join(first.server.port, guest.session, { name: 'Ada' });
++  c.send({ t: 'input', inputs: inputs(1, 20, { strafe: 1 }) });
++  await c.until((m) => m.t === 'snap' && m.ack === 20);
++  const last = c.me(w.id)!;
++  await first.server.close(); // Flushes every connected player to the database.
++  first.store.close();
++
++  const second = await boot();
++  assert.equal(second.secret, first.secret, 'development secret is persisted');
++  const back = await Client.join(second.server.port, guest.session);
++  assert.equal(back.w.you.name, 'Ada');
++  assert.equal(back.w.restored, true);
++  assert.ok(Math.abs(back.w.you.x - last.x) < 0.001 && Math.abs(back.w.you.z - last.z) < 0.001, `${last.x},${last.z} vs ${back.w.you.x},${back.w.you.z}`);
++  assert.notEqual(back.w.you.x, spawnState(world, 0).x);
++  await second.server.close();
++  second.store.close();
++
++  const third = await boot();
++  third.store.setMeta('dev_session_secret', 'y'.repeat(64)); // Simulate losing the secret.
++  const sessions = createSessionCodec('y'.repeat(64));
++  assert.equal(sessions.verify(guest.session, Date.now()), null);
++  await third.server.close();
++  third.store.close();
++});
+diff --git a/apps/web/src/account.ts b/apps/web/src/account.ts
+new file mode 100644
+index 0000000..bc71a2d
+--- /dev/null
++++ b/apps/web/src/account.ts
+@@ -0,0 +1,81 @@
++/** Guest session kept on this device. The server issues it and is the only judge of whether it is valid. */
++import { SESSION_PATTERN } from '../../../packages/shared/src/protocol.ts';
++
++const KEY = 'genz.account.v1';
++/** Ask for a fresh session when the current one is this close to expiry. */
++const RENEW_BEFORE_MS = 60_000;
++
++interface Stored {
++  session: string;
++  expiresAt: number;
++}
++
++export interface Account {
++  /** The current session, creating a guest account if needed. Null when the server cannot be reached. */
++  get(): Promise<string | null>;
++  /** Forget the session, for example after the server rejected it. */
++  reset(): void;
++}
++
++function isStored(value: unknown): value is Stored {
++  if (typeof value !== 'object' || value === null) return false;
++  const v = value as Record<string, unknown>;
++  return typeof v.session === 'string' && SESSION_PATTERN.test(v.session) && typeof v.expiresAt === 'number';
++}
++
++export function createAccount(): Account {
++  // Kept in memory too, so a browser that blocks storage still works within one page visit.
++  let memory: Stored | null = null;
++  let pending: Promise<string | null> | null = null;
++
++  const read = (): Stored | null => {
++    try {
++      const saved: unknown = JSON.parse(localStorage.getItem(KEY) ?? 'null');
++      if (isStored(saved)) return saved;
++    } catch {
++      // Storage unavailable or corrupt.
++    }
++    return memory;
++  };
++  const write = (stored: Stored) => {
++    memory = stored;
++    try {
++      localStorage.setItem(KEY, JSON.stringify(stored));
++    } catch {
++      // Falls back to memory.
++    }
++  };
++
++  const create = async (): Promise<string | null> => {
++    try {
++      const response = await fetch('/api/guest', { method: 'POST' });
++      if (!response.ok) return null;
++      const body: unknown = await response.json();
++      if (!isStored({ session: (body as Record<string, unknown>)?.session, expiresAt: (body as Record<string, unknown>)?.expiresAt })) return null;
++      const stored = body as Stored;
++      write({ session: stored.session, expiresAt: stored.expiresAt });
++      return stored.session;
++    } catch {
++      return null;
++    }
++  };
++
++  return {
++    get() {
++      const current = read();
++      if (current && current.expiresAt - Date.now() > RENEW_BEFORE_MS) return Promise.resolve(current.session);
++      pending ??= create().finally(() => {
++        pending = null;
++      });
++      return pending;
++    },
++    reset() {
++      memory = null;
++      try {
++        localStorage.removeItem(KEY);
++      } catch {
++        // Nothing to clear.
++      }
++    },
++  };
++}
+diff --git a/apps/web/src/main.ts b/apps/web/src/main.ts
+index 52b8b4c..482cd90 100644
+--- a/apps/web/src/main.ts
++++ b/apps/web/src/main.ts
+@@ -6,6 +6,7 @@ import { findInteractable } from '../../../packages/game-core/src/interaction.ts
+ import { FIXED_DT, spawnPlayer, stepPlayer, type PlayerState } from '../../../packages/game-core/src/movement.ts';
+ import { Predictor } from '../../../packages/game-core/src/prediction.ts';
+ import content from '../content/world.dev.json';
++import { createAccount } from './account.ts';
+ import { createInput } from './input.ts';
+ import { createMenu } from './menu.ts';
+ import { createNet, type Net, type NetStatus } from './net.ts';
+@@ -76,10 +77,12 @@ function start() {
+ 
+   if (served) {
+     const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+-    net = createNet(`${scheme}://${location.host}/ws`, DEFAULT_ROOM, settings.name.trim() || null, {
++    net = createNet(`${scheme}://${location.host}/ws`, DEFAULT_ROOM, settings.name.trim() || null, createAccount(), {
+       onWelcome(msg) {
+         myId = msg.id;
+         myName = msg.you.name;
++        if (msg.restored) el('message').textContent = 'Welcome back. Your last position was restored.';
++        if (msg.restored) messageTimer = 4000;
+         predictor.reset(toState(msg.you));
+         player = predictor.state;
+         unsent.length = 0;
+diff --git a/apps/web/src/net.ts b/apps/web/src/net.ts
+index fb2f7e2..4314423 100644
+--- a/apps/web/src/net.ts
++++ b/apps/web/src/net.ts
+@@ -1,7 +1,8 @@
+ /** Browser WebSocket client: join, resume after drops, and stop retrying when it is pointless. */
+ import {
+-  PROTOCOL_VERSION, TOKEN_PATTERN, parseServerMessage, type ErrorCode, type InputCmd, type SnapMessage, type WelcomeMessage,
++  PROTOCOL_VERSION, parseServerMessage, type ErrorCode, type InputCmd, type SnapMessage, type WelcomeMessage,
+ } from '../../../packages/shared/src/protocol.ts';
++import type { Account } from './account.ts';
+ 
+ export type NetStatus = 'connecting' | 'online' | 'reconnecting' | 'solo' | 'closed';
+ 
+@@ -16,41 +17,22 @@ export interface Net {
+   close(): void;
+ }
+ 
+-const SESSION_KEY = 'genz.session.v1';
+ const RETRY_DELAYS_MS = [300, 1000, 2000, 4000, 8000];
+ const ATTEMPT_TIMEOUT_MS = 4000;
+ /** Without ever connecting, give up after this many attempts and play alone. */
+ const SOLO_AFTER_ATTEMPTS = 3;
++/** A rejected session is replaced once; rejected again means signing in is not working. */
++const MAX_UNAUTHORIZED = 2;
+ /** Errors after which reconnecting would not help. */
+ const FATAL: ReadonlySet<ErrorCode> = new Set(['room_full', 'too_many_rooms', 'bad_version', 'kicked', 'replaced']);
+ 
+-function loadToken(room: string): string | null {
+-  try {
+-    const saved: unknown = JSON.parse(sessionStorage.getItem(SESSION_KEY) ?? 'null');
+-    if (typeof saved === 'object' && saved !== null) {
+-      const { room: savedRoom, token } = saved as Record<string, unknown>;
+-      if (savedRoom === room && typeof token === 'string' && TOKEN_PATTERN.test(token)) return token;
+-    }
+-  } catch {
+-    // Storage unavailable: join as a new player.
+-  }
+-  return null;
+-}
+-
+-function saveToken(room: string, token: string): void {
+-  try {
+-    sessionStorage.setItem(SESSION_KEY, JSON.stringify({ room, token }));
+-  } catch {
+-    // Resuming after a reload will not work; everything else does.
+-  }
+-}
+-
+-export function createNet(url: string, room: string, name: string | null, handlers: NetHandlers): Net {
++export function createNet(url: string, room: string, name: string | null, account: Account, handlers: NetHandlers): Net {
+   let socket: WebSocket | null = null;
+   let attempts = 0;
+   let everConnected = false;
+   let fatal = false;
+   let stopped = false;
++  let unauthorized = 0;
+   let retryTimer: ReturnType<typeof setTimeout> | undefined;
+ 
+   const retry = () => {
+@@ -67,6 +49,14 @@ export function createNet(url: string, room: string, name: string | null, handle
+   const connect = () => {
+     if (stopped) return;
+     handlers.onStatus(everConnected ? 'reconnecting' : 'connecting', everConnected ? 'Reconnecting…' : 'Connecting…');
++    void account.get().then((session) => {
++      if (stopped) return;
++      if (session === null) return retry(); // No server to create an account with.
++      open(session);
++    });
++  };
++
++  const open = (session: string) => {
+     let ws: WebSocket;
+     try {
+       ws = new WebSocket(url);
+@@ -78,7 +68,7 @@ export function createNet(url: string, room: string, name: string | null, handle
+     const stuck = setTimeout(() => ws.close(), ATTEMPT_TIMEOUT_MS);
+     ws.onopen = () => {
+       clearTimeout(stuck);
+-      ws.send(JSON.stringify({ t: 'hello', v: PROTOCOL_VERSION, room, name, token: loadToken(room) }));
++      ws.send(JSON.stringify({ t: 'hello', v: PROTOCOL_VERSION, room, name, session }));
+     };
+     ws.onmessage = (event) => {
+       if (typeof event.data !== 'string') return;
+@@ -88,11 +78,17 @@ export function createNet(url: string, room: string, name: string | null, handle
+       if (msg.t === 'welcome') {
+         everConnected = true;
+         attempts = 0;
+-        saveToken(room, msg.token);
++        unauthorized = 0;
+         handlers.onWelcome(msg);
+         handlers.onStatus('online', msg.resumed ? 'Reconnected.' : 'Connected.');
+       } else if (msg.t === 'snap') {
+         handlers.onSnapshot(msg);
++      } else if (msg.code === 'unauthorized') {
++        account.reset(); // The next attempt gets a fresh guest account.
++        if (++unauthorized >= MAX_UNAUTHORIZED) {
++          fatal = true;
++          handlers.onStatus('closed', 'Could not sign in. Reload the page to try again.');
++        }
+       } else if (FATAL.has(msg.code)) {
+         fatal = true;
+         handlers.onStatus('closed', msg.message);
+diff --git a/docs/architecture/0006-accounts-and-persistence.md b/docs/architecture/0006-accounts-and-persistence.md
+new file mode 100644
+index 0000000..aef6150
+--- /dev/null
++++ b/docs/architecture/0006-accounts-and-persistence.md
+@@ -0,0 +1,35 @@
++# ADR 0006: Accounts and persistence (M3)
++
++Status: accepted for the prototype; the provider and database host are still open decisions.
++
++## Decision
++- **Guest accounts.** `POST /api/guest` creates an account and returns a signed session. The browser keeps it in
++  `localStorage` (`genz.account.v1`). The WebSocket `hello` must carry a valid session; otherwise `unauthorized`.
++- **Sessions** are `v1.<account uuid>.<expiry>.<HMAC-SHA256>`, 30-day TTL, verified in constant time. No account data
++  is inside the token beyond the id. A suspended or deleted account is rejected even with a valid token.
++- **Secret.** `GENZ_SESSION_SECRET` (32+ chars). Production refuses to start without it. Dev generates one and keeps
++  it in the `meta` table. Rotating the secret invalidates all sessions (clients then get a new guest account).
++- **Storage.** SQLite via `node:sqlite`, behind a `Store` interface. STRICT tables, CHECK constraints, foreign keys
++  with cascade, parameterised queries only. Tables: `accounts`, `profiles`, `player_state` (per account + world), `meta`.
++- **Migrations.** Append-only list in `migrations.ts`, each in a transaction, recorded in `schema_migrations`.
++  A database newer than the code is refused. Never edit a shipped migration; add a new one.
++- **Persistence.** Name and last position (`x,y,z,facing`) saved on leave, on removal, every 30 s, and on shutdown.
++  On join the saved position is used only if still free in the current world (`isPositionFree`); else the spawn slot.
++- **One connection per account.** A new connection replaces the old one (`replaced`). Moving rooms saves first.
++- **Abuse limits.** Per-IP guest creation limiter (burst 5, 5/min), account cap (10 000), guest retention purge
++  (default 180 days, at startup). Logs never contain sessions or account ids.
++
++## Why
++Cheapest path to "only authenticated players join, profile survives restart" without choosing a provider blind.
++The `Store` interface and the session check are the seams where a real provider (Supabase or other) and PostgreSQL
++plug in later without touching room or movement code.
++
++## Not done / known gaps
++- No email, phone or social login, no account recovery, no linking a guest to a real identity. Guest = browser storage.
++- localStorage token can be stolen by XSS. No CSP, no TLS in the repo yet. Cookie-based sessions to be reconsidered.
++- Per-IP limit trusts the socket address: behind a proxy it needs a trusted `X-Forwarded-For` policy.
++- SQLite is single-process, single-host. No PostgreSQL adapter, no backups, no multi-instance rooms.
++- `node:sqlite` is experimental in Node 22.
++- Only name and position persist. Inventory, XP and ledger arrive with M4 and need their own migrations and tests.
++- Data protection (NDPR) review of what is stored and for how long is not done.
++- Not exercised: Safari/Firefox, real phones, real networks, load.
+diff --git a/docs/roadmap.md b/docs/roadmap.md
+index 4dcd6c5..eda4648 100644
+--- a/docs/roadmap.md
++++ b/docs/roadmap.md
+@@ -5,7 +5,7 @@
+ | M0 | Foundation + single-player greybox | none | Built. Real-device testing still pending |
+ | M1 | Dependencies, lockfile, lint, CI, git. In progress: needs lockfile and first CI run | package access | Clean install and `check` pass in CI; Three.js decision recorded |
+ | M2 | Multiplayer spike: 2 clients, authoritative movement. Built on branch m2-multiplayer; not yet merged or CI-verified | M1 | Two browsers see each other; server rejects bad input; reconnect tested |
+-| M3 | Auth, profile, persistence (completes Phase 1) | M2, auth + DB choice | Only authenticated players join; profile survives restart; migrations tested |
++| M3 | Auth, profile, persistence (completes Phase 1). Built on branch m3-accounts with guest accounts + SQLite; not merged; lint/CI not run; real auth provider and Postgres still open | M2, auth + DB choice | Only authenticated players join; profile survives restart; migrations tested |
+ | M4 | Needs, XP, virtual ledger, inventory | M3, balance rules | Server-side rule, idempotency and abuse tests pass |
+ | M5 | Vehicles, jobs, inbox, leaderboards (completes Phase 2) | M4, wealth metric | Persistence, block/report and anti-cheat tests pass |
+ | M6 | World, interiors, music, social systems (Phase 3) | campus references, music + rights | Mobile performance targets met |
+diff --git a/packages/game-core/src/movement.ts b/packages/game-core/src/movement.ts
+index e7f3ddf..7bcf8a7 100644
+--- a/packages/game-core/src/movement.ts
++++ b/packages/game-core/src/movement.ts
+@@ -71,6 +71,19 @@ function pushOut(x: number, z: number, b: Block): [number, number] {
+   return [exits[0]![1], exits[0]![2]];
+ }
+ 
++/** True when a body standing at this spot would not be inside the boundary or a solid block. */
++export function isPositionFree(world: World, x: number, y: number, z: number): boolean {
++  if (![x, y, z].every(Number.isFinite)) return false;
++  const limit = world.halfSize - TUNING.radius;
++  if (Math.abs(x) > limit || Math.abs(z) > limit || y < 0 || y > 200) return false;
++  for (const b of world.blocks) {
++    if (!b.solid) continue;
++    const blocksBody = y + TUNING.stepHeight < b.base + b.height && y + TUNING.height > b.base;
++    if (blocksBody && overlaps(x, z, b)) return false;
++  }
++  return true;
++}
++
+ export function stepPlayer(s: PlayerState, input: MoveInput, world: World, dt = FIXED_DT): PlayerState {
+   // Input is treated as untrusted: clamp and normalise so no input can exceed run speed.
+   let strafe = clamp(finite(input.strafe), -1, 1);
+diff --git a/packages/game-core/test/core.test.ts b/packages/game-core/test/core.test.ts
+index cd1ffbe..929536f 100644
+--- a/packages/game-core/test/core.test.ts
++++ b/packages/game-core/test/core.test.ts
+@@ -1,7 +1,7 @@
+ import { test } from 'node:test';
+ import assert from 'node:assert/strict';
+ import { parseWorld, type Block, type World } from '../../shared/src/world.ts';
+-import { FIXED_DT, TUNING, spawnPlayer, stepPlayer, type MoveInput, type PlayerState } from '../src/movement.ts';
++import { FIXED_DT, TUNING, isPositionFree, spawnPlayer, stepPlayer, type MoveInput, type PlayerState } from '../src/movement.ts';
+ import { cameraPosition } from '../src/camera.ts';
+ import { findInteractable } from '../src/interaction.ts';
+ import fixture from '../../../apps/web/content/world.dev.json' with { type: 'json' };
+@@ -86,3 +86,14 @@ test('interaction picks the nearest in range', () => {
+   assert.equal(findInteractable(0, 0, [item('far', 1.5), item('near', 0.5)])?.id, 'near');
+   assert.equal(findInteractable(10, 0, [item('a', 0)]), null);
+ });
++
++test('isPositionFree rejects blocks, boundary, bad numbers, and allows standing on top', () => {
++  const w = world([block({ x: 0, z: 0, width: 4, depth: 4, height: 3 })]);
++  assert.equal(isPositionFree(w, 5, 0, 5), true);
++  assert.equal(isPositionFree(w, 0, 0, 0), false);
++  assert.equal(isPositionFree(w, 0, 3, 0), true); // standing on the roof
++  assert.equal(isPositionFree(w, 0, 1.5, 0), false);
++  assert.equal(isPositionFree(w, 19.9, 0, 0), false); // outside the boundary
++  assert.equal(isPositionFree(w, Number.NaN, 0, 0), false);
++  assert.equal(isPositionFree(w, 5, -1, 5), false);
++});
+diff --git a/packages/shared/src/protocol.ts b/packages/shared/src/protocol.ts
+index 6f42b3e..762f9da 100644
+--- a/packages/shared/src/protocol.ts
++++ b/packages/shared/src/protocol.ts
+@@ -1,5 +1,5 @@
+ /** Wire protocol between browser and game server. Every received message is untrusted and validated. */
+-export const PROTOCOL_VERSION = 1;
++export const PROTOCOL_VERSION = 2;
+ export const DEFAULT_ROOM = 'main';
+ export const LIMITS = {
+   maxMessageBytes: 4096,
+@@ -8,7 +8,8 @@ export const LIMITS = {
+   maxPlayersInSnapshot: 256,
+ } as const;
+ export const ROOM_ID_PATTERN = /^[a-z0-9-]{1,24}$/;
+-export const TOKEN_PATTERN = /^[0-9a-f]{32}$/;
++/** Opaque to the client: issued by the server, only checked for shape here. */
++export const SESSION_PATTERN = /^[A-Za-z0-9._-]{1,200}$/;
+ 
+ export interface InputCmd {
+   /** Starts at 1 for every connection and must strictly increase. */
+@@ -32,12 +33,12 @@ export interface SnapPlayer {
+ }
+ 
+ export type ClientMessage =
+-  | { t: 'hello'; v: number; room: string; name: string | null; token: string | null }
++  | { t: 'hello'; v: number; room: string; name: string | null; session: string }
+   | { t: 'input'; inputs: InputCmd[] };
+ 
+ export const ERROR_CODES = [
+   'bad_message', 'bad_version', 'rate_limited', 'room_full', 'too_many_rooms',
+-  'not_joined', 'kicked', 'replaced', 'timeout',
++  'not_joined', 'kicked', 'replaced', 'timeout', 'unauthorized',
+ ] as const;
+ export type ErrorCode = (typeof ERROR_CODES)[number];
+ 
+@@ -45,9 +46,11 @@ export interface WelcomeMessage {
+   t: 'welcome';
+   v: number;
+   id: number;
+-  token: string;
+   room: string;
++  /** Rejoined a player who was still in the room after a dropped connection. */
+   resumed: boolean;
++  /** Position was loaded from the saved profile. */
++  restored: boolean;
+   tickHz: number;
+   snapshotHz: number;
+   you: SnapPlayer;
+@@ -132,7 +135,7 @@ export function parseClientMessage(raw: string): Parsed<ClientMessage> {
+         v: int(m.v, 'v', 0, 1_000_000),
+         room: m.room === undefined || m.room === null ? DEFAULT_ROOM : matching(m.room, 'room', ROOM_ID_PATTERN),
+         name: m.name === undefined || m.name === null ? null : text(m.name, 'name', 64),
+-        token: m.token === undefined || m.token === null ? null : matching(m.token, 'token', TOKEN_PATTERN),
++        session: matching(m.session, 'session', SESSION_PATTERN),
+       };
+     }
+     if (m.t === 'input') {
+@@ -169,9 +172,9 @@ export function parseServerMessage(raw: string): Parsed<ServerMessage> {
+         t: 'welcome',
+         v: int(m.v, 'v', 0, 1_000_000),
+         id: int(m.id, 'id', 1, 2_147_483_647),
+-        token: matching(m.token, 'token', TOKEN_PATTERN),
+         room: matching(m.room, 'room', ROOM_ID_PATTERN),
+         resumed: bool(m.resumed, 'resumed'),
++        restored: bool(m.restored, 'restored'),
+         tickHz: ranged(m.tickHz, 'tickHz', 1, 240),
+         snapshotHz: ranged(m.snapshotHz, 'snapshotHz', 1, 240),
+         you: snapPlayer(m.you, 'you'),
+diff --git a/packages/shared/test/protocol.test.ts b/packages/shared/test/protocol.test.ts
+index 779c727..a4b5295 100644
+--- a/packages/shared/test/protocol.test.ts
++++ b/packages/shared/test/protocol.test.ts
+@@ -9,16 +9,20 @@ const send = (inputs: unknown[]) => parseClientMessage(JSON.stringify({ t: 'inpu
+ const player = { id: 1, name: 'A', x: 0, y: 0, z: 0, vy: 0, facing: 0, grounded: true };
+ 
+ test('accepts a valid hello and applies defaults', () => {
+-  const r = parseClientMessage('{"t":"hello","v":1}');
+-  assert.deepEqual(r, { ok: true, value: { t: 'hello', v: 1, room: 'main', name: null, token: null } });
++  const r = parseClientMessage('{"t":"hello","v":2,"session":"v1.abc.123.sig"}');
++  assert.deepEqual(r, { ok: true, value: { t: 'hello', v: 2, room: 'main', name: null, session: 'v1.abc.123.sig' } });
+ });
+ test('rejects bad hello fields', () => {
+   for (const hello of [
+-    { t: 'hello', v: 1.5 },
+-    { t: 'hello', v: 1, room: 'Bad Room!' },
+-    { t: 'hello', v: 1, token: 'short' },
+-    { t: 'hello', v: 1, name: 'x'.repeat(65) },
+-    { t: 'hello', v: 1, name: 5 },
++    { t: 'hello', v: 1.5, session: 's' },
++    { t: 'hello', v: 2 },
++    { t: 'hello', v: 2, session: '' },
++    { t: 'hello', v: 2, session: 'has space' },
++    { t: 'hello', v: 2, session: 's'.repeat(201) },
++    { t: 'hello', v: 2, session: 5 },
++    { t: 'hello', v: 2, session: 's', room: 'Bad Room!' },
++    { t: 'hello', v: 2, session: 's', name: 'x'.repeat(65) },
++    { t: 'hello', v: 2, session: 's', name: 5 },
+   ]) assert.equal(parseClientMessage(JSON.stringify(hello)).ok, false, JSON.stringify(hello));
+ });
+ test('rejects garbage, unknown types and non-objects', () => {
