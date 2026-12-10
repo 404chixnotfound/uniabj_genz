@@ -5,7 +5,7 @@
 | M0 | Foundation + single-player greybox | none | Built. Real-device testing still pending |
 | M1 | Dependencies, lockfile, lint, CI, git. In progress: needs lockfile and first CI run | package access | Clean install and `check` pass in CI; Three.js decision recorded |
 | M2 | Multiplayer spike: 2 clients, authoritative movement. Built on branch m2-multiplayer; not yet merged or CI-verified | M1 | Two browsers see each other; server rejects bad input; reconnect tested |
-| M3 | Auth, profile, persistence (completes Phase 1) | M2, auth + DB choice | Only authenticated players join; profile survives restart; migrations tested |
+| M3 | Auth, profile, persistence (completes Phase 1). Built on branch m3-accounts with guest accounts + SQLite; not merged; lint/CI not run; real auth provider and Postgres still open | M2, auth + DB choice | Only authenticated players join; profile survives restart; migrations tested |
 | M4 | Needs, XP, virtual ledger, inventory | M3, balance rules | Server-side rule, idempotency and abuse tests pass |
 | M5 | Vehicles, jobs, inbox, leaderboards (completes Phase 2) | M4, wealth metric | Persistence, block/report and anti-cheat tests pass |
 | M6 | World, interiors, music, social systems (Phase 3) | campus references, music + rights | Mobile performance targets met |

@@ -71,6 +71,19 @@ function pushOut(x: number, z: number, b: Block): [number, number] {
   return [exits[0]![1], exits[0]![2]];
 }
 
+/** True when a body standing at this spot would not be inside the boundary or a solid block. */
+export function isPositionFree(world: World, x: number, y: number, z: number): boolean {
+  if (![x, y, z].every(Number.isFinite)) return false;
+  const limit = world.halfSize - TUNING.radius;
+  if (Math.abs(x) > limit || Math.abs(z) > limit || y < 0 || y > 200) return false;
+  for (const b of world.blocks) {
+    if (!b.solid) continue;
+    const blocksBody = y + TUNING.stepHeight < b.base + b.height && y + TUNING.height > b.base;
+    if (blocksBody && overlaps(x, z, b)) return false;
+  }
+  return true;
+}
+
 export function stepPlayer(s: PlayerState, input: MoveInput, world: World, dt = FIXED_DT): PlayerState {
   // Input is treated as untrusted: clamp and normalise so no input can exceed run speed.
   let strafe = clamp(finite(input.strafe), -1, 1);

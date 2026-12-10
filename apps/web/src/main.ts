@@ -6,6 +6,7 @@ import { findInteractable } from '../../../packages/game-core/src/interaction.ts
 import { FIXED_DT, spawnPlayer, stepPlayer, type PlayerState } from '../../../packages/game-core/src/movement.ts';
 import { Predictor } from '../../../packages/game-core/src/prediction.ts';
 import content from '../content/world.dev.json';
+import { createAccount } from './account.ts';
 import { createInput } from './input.ts';
 import { createMenu } from './menu.ts';
 import { createNet, type Net, type NetStatus } from './net.ts';
@@ -76,10 +77,12 @@ function start() {
 
   if (served) {
     const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
-    net = createNet(`${scheme}://${location.host}/ws`, DEFAULT_ROOM, settings.name.trim() || null, {
+    net = createNet(`${scheme}://${location.host}/ws`, DEFAULT_ROOM, settings.name.trim() || null, createAccount(), {
       onWelcome(msg) {
         myId = msg.id;
         myName = msg.you.name;
+        if (msg.restored) el('message').textContent = 'Welcome back. Your last position was restored.';
+        if (msg.restored) messageTimer = 4000;
         predictor.reset(toState(msg.you));
         player = predictor.state;
         unsent.length = 0;

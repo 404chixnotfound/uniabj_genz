@@ -6,8 +6,11 @@ import type { World } from '../../../packages/shared/src/world.ts';
 import {
   LIMITS, PROTOCOL_VERSION, parseClientMessage, type ErrorCode, type ErrorMessage, type WelcomeMessage,
 } from '../../../packages/shared/src/protocol.ts';
-import { TokenBucket } from './rate-limit.ts';
-import { RoomManager } from './room.ts';
+import type { PlayerState } from '../../../packages/game-core/src/movement.ts';
+import { KeyedLimiter, TokenBucket } from './rate-limit.ts';
+import { RoomManager, sanitizeName } from './room.ts';
+import type { SessionCodec } from './session.ts';
+import type { Store } from './store.ts';
 
 const OPEN = 1;
 /** Protocol violations tolerated per connection before it is closed. */
@@ -15,6 +18,10 @@ export const MAX_STRIKES = 10;
 
 export interface ServerOptions {
   world: World;
+  /** Identifies the world in saved player data. */
+  worldId: string;
+  store: Store;
+  sessions: SessionCodec;
   port?: number;
   host?: string;
   /** Built single-file client served at `/`. */
@@ -22,12 +29,17 @@ export interface ServerOptions {
   maxPlayersPerRoom?: number;
   maxRooms?: number;
   maxConnections?: number;
+  maxAccounts?: number;
+  /** New guest accounts allowed per IP address: a burst, then this many per minute. */
+  guestBurst?: number;
+  guestPerMinute?: number;
   graceMs?: number;
   helloTimeoutMs?: number;
   sweepMs?: number;
+  autosaveMs?: number;
   tickHz?: number;
   snapshotHz?: number;
-  /** Extra browser origins allowed to open a WebSocket. Same-host origins are always allowed. */
+  /** Extra browser origins allowed to open a WebSocket or create a guest. Same-host origins are always allowed. */
   allowedOrigins?: string[];
   log?: (event: string, data?: Record<string, unknown>) => void;
 }
@@ -37,6 +49,7 @@ export interface GameServer {
   rooms: RoomManager;
   /** Abruptly drops every connection, like a network failure. For tests and chaos checks. */
   dropConnections(): void;
+  /** Stops the server after saving every player. Does not close the store. */
   close(): Promise<void>;
 }
 
@@ -45,26 +58,47 @@ interface Conn {
   bucket: TokenBucket;
   alive: boolean;
   strikes: number;
+  accountId: string | null;
   roomId: string | null;
   playerId: number | null;
   helloTimer: ReturnType<typeof setTimeout> | null;
 }
 
-const key = (roomId: string, playerId: number) => `${roomId}/${playerId}`;
-
 export async function startGameServer(options: ServerOptions): Promise<GameServer> {
+  const { store, sessions, worldId } = options;
   const tickHz = options.tickHz ?? 60;
   const snapshotHz = options.snapshotHz ?? 20;
   const helloTimeoutMs = options.helloTimeoutMs ?? 5000;
   const maxConnections = options.maxConnections ?? 200;
+  const maxAccounts = options.maxAccounts ?? 10_000;
   const log = options.log ?? (() => {});
+  const guestLimiter = new KeyedLimiter(options.guestBurst ?? 5, (options.guestPerMinute ?? 5) / 60);
+
+  /** Saving must never crash the server: a failed save is logged and retried at the next opportunity. */
+  const save = (entries: readonly { accountId: string; state: PlayerState }[]) => {
+    try {
+      store.saveStates(worldId, entries, Date.now());
+    } catch (error) {
+      log('save_failed', { count: entries.length, error: error instanceof Error ? error.message : 'unknown' });
+    }
+  };
+  const touch = (accountId: string) => {
+    try {
+      store.touch(accountId, Date.now());
+    } catch (error) {
+      log('touch_failed', { error: error instanceof Error ? error.message : 'unknown' });
+    }
+  };
   const rooms = new RoomManager(options.world, {
     maxRooms: options.maxRooms ?? 20,
     maxPlayersPerRoom: options.maxPlayersPerRoom ?? 16,
     graceMs: options.graceMs ?? 30_000,
+    onRemove: (accountId, state) => save([{ accountId, state }]),
   });
   const conns = new Set<Conn>();
-  const byPlayer = new Map<string, Conn>();
+  const byAccount = new Map<string, Conn>();
+  /** Once shutdown starts, everything has been saved: late socket events must not touch the store. */
+  let closing = false;
 
   const sendText = (conn: Conn, text: string) => {
     if (conn.ws.readyState !== OPEN) return;
@@ -86,18 +120,49 @@ export async function startGameServer(options: ServerOptions): Promise<GameServe
     sendText(conn, JSON.stringify(error));
   };
 
+  const originAllowed = (req: IncomingMessage): boolean => {
+    const origin = req.headers.origin;
+    if (origin === undefined) return true; // Not a browser.
+    if (options.allowedOrigins?.includes(origin)) return true;
+    try {
+      return new URL(origin).host === req.headers.host;
+    } catch {
+      return false;
+    }
+  };
+
+  const headers = {
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer',
+    'x-frame-options': 'DENY',
+    'cache-control': 'no-store',
+  };
+  const json = (res: ServerResponse, status: number, body: unknown, extra: Record<string, string> = {}) => {
+    res.writeHead(status, { ...headers, ...extra, 'content-type': 'application/json' }).end(JSON.stringify(body));
+  };
+
   const serveHttp = async (req: IncomingMessage, res: ServerResponse) => {
-    const headers = {
-      'x-content-type-options': 'nosniff',
-      'referrer-policy': 'no-referrer',
-      'x-frame-options': 'DENY',
-      'cache-control': 'no-store',
-    };
+    const path = (req.url ?? '/').split('?')[0];
+
+    if (path === '/api/guest') {
+      req.resume(); // No body is expected; discard anything sent.
+      if (req.method !== 'POST') return void res.writeHead(405, { ...headers, allow: 'POST' }).end();
+      if (!originAllowed(req)) return void res.writeHead(403, headers).end();
+      const now = Date.now();
+      if (!guestLimiter.take(req.socket.remoteAddress ?? 'unknown', now)) {
+        return json(res, 429, { error: 'Too many new accounts from this address. Try again later.' }, { 'retry-after': '60' });
+      }
+      if (store.countAccounts() >= maxAccounts) return json(res, 503, { error: 'Registrations are closed.' });
+      const { account } = store.createGuest(now);
+      const { token, expiresAt } = sessions.issue(account.id, now);
+      log('guest_created');
+      return json(res, 201, { session: token, expiresAt });
+    }
+
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       res.writeHead(405, { ...headers, allow: 'GET, HEAD' }).end();
       return;
     }
-    const path = (req.url ?? '/').split('?')[0];
     if (path === '/' || path === '/index.html') {
       try {
         const body = await readFile(options.htmlPath ?? '');
@@ -107,11 +172,7 @@ export async function startGameServer(options: ServerOptions): Promise<GameServe
       }
       return;
     }
-    if (path === '/healthz') {
-      res.writeHead(200, { ...headers, 'content-type': 'application/json' })
-        .end(JSON.stringify({ ok: true, rooms: rooms.roomCount, players: rooms.playerCount }));
-      return;
-    }
+    if (path === '/healthz') return json(res, 200, { ok: true, rooms: rooms.roomCount, players: rooms.playerCount });
     res.writeHead(404, headers).end();
   };
 
@@ -122,17 +183,6 @@ export async function startGameServer(options: ServerOptions): Promise<GameServe
     });
   });
   const wss = new WebSocketServer({ noServer: true, maxPayload: LIMITS.maxMessageBytes, perMessageDeflate: false });
-
-  const originAllowed = (req: IncomingMessage): boolean => {
-    const origin = req.headers.origin;
-    if (origin === undefined) return true; // Not a browser. Real auth arrives with accounts.
-    if (options.allowedOrigins?.includes(origin)) return true;
-    try {
-      return new URL(origin).host === req.headers.host;
-    } catch {
-      return false;
-    }
-  };
 
   http.on('upgrade', (req, socket, head) => {
     const reject = (status: string) => {
@@ -153,7 +203,8 @@ export async function startGameServer(options: ServerOptions): Promise<GameServe
 
   function onConnection(ws: WebSocket) {
     const conn: Conn = {
-      ws, bucket: new TokenBucket(60, 40), alive: true, strikes: 0, roomId: null, playerId: null, helloTimer: null,
+      ws, bucket: new TokenBucket(60, 40), alive: true, strikes: 0,
+      accountId: null, roomId: null, playerId: null, helloTimer: null,
     };
     conns.add(conn);
     conn.helloTimer = setTimeout(() => fail(conn, 'timeout', 'No hello received.'), helloTimeoutMs);
@@ -170,45 +221,72 @@ export async function startGameServer(options: ServerOptions): Promise<GameServe
       const msg = parsed.value;
 
       if (msg.t === 'hello') {
-        if (conn.playerId !== null) return strike(conn, 'bad_message', 'Already joined.');
+        if (conn.accountId !== null) return strike(conn, 'bad_message', 'Already joined.');
         if (msg.v !== PROTOCOL_VERSION) return fail(conn, 'bad_version', `Protocol version ${PROTOCOL_VERSION} required.`);
-        const joined = rooms.join(msg.room, msg.name, msg.token);
+        const now = Date.now();
+        const accountId = sessions.verify(msg.session, now);
+        const account = accountId === null ? null : store.getAccount(accountId);
+        if (accountId === null || account === null || account.status !== 'active') {
+          return fail(conn, 'unauthorized', 'Session is not valid. Start a new one.');
+        }
+
+        // Resolve the display name: a valid requested name updates the profile.
+        let name = store.getDisplayName(accountId) ?? 'Guest';
+        const requested = sanitizeName(msg.name);
+        if (requested !== null && requested !== name) {
+          store.setDisplayName(accountId, requested, now);
+          name = requested;
+        }
+
+        // One live connection per account. Same room: the player is resumed in place.
+        // Different room: the old player is removed (and saved) first, so the saved position is current.
+        const previous = byAccount.get(accountId);
+        if (previous && previous !== conn) {
+          if (previous.roomId !== null && previous.roomId !== msg.room) rooms.get(previous.roomId)?.removeAccount(accountId);
+          byAccount.set(accountId, conn);
+          fail(previous, 'replaced', 'This account was opened somewhere else.');
+        }
+
+        const joined = rooms.join(msg.room, accountId, name, store.loadState(accountId, worldId));
         if (!joined.ok) {
+          if (byAccount.get(accountId) === conn) byAccount.delete(accountId);
           return fail(conn, joined.code, joined.code === 'room_full' ? 'Room is full.' : 'Too many rooms.');
         }
         if (conn.helloTimer) clearTimeout(conn.helloTimer);
         conn.helloTimer = null;
+        conn.accountId = accountId;
         conn.roomId = joined.room.id;
         conn.playerId = joined.id;
-        const k = key(joined.room.id, joined.id);
-        const previous = byPlayer.get(k);
-        byPlayer.set(k, conn);
-        if (previous && previous !== conn) fail(previous, 'replaced', 'This session was opened somewhere else.');
+        byAccount.set(accountId, conn);
+        touch(accountId);
         const you = joined.room.snapshotPlayer(joined.id);
         if (!you) return fail(conn, 'bad_message', 'Join failed.');
         const welcome: WelcomeMessage = {
-          t: 'welcome', v: PROTOCOL_VERSION, id: joined.id, token: joined.token, room: joined.room.id,
-          resumed: joined.resumed, tickHz, snapshotHz, you, players: joined.room.snapshotPlayers(),
+          t: 'welcome', v: PROTOCOL_VERSION, id: joined.id, room: joined.room.id, resumed: joined.resumed,
+          restored: joined.restored, tickHz, snapshotHz, you, players: joined.room.snapshotPlayers(),
         };
         sendText(conn, JSON.stringify(welcome));
-        log('join', { room: joined.room.id, id: joined.id, resumed: joined.resumed });
+        log('join', { room: joined.room.id, id: joined.id, resumed: joined.resumed, restored: joined.restored });
         return;
       }
 
       if (conn.roomId === null || conn.playerId === null) return strike(conn, 'not_joined', 'Send hello first.');
-      const room = rooms.get(conn.roomId);
-      const result = room?.handleInputs(conn.playerId, msg.inputs);
+      const result = rooms.get(conn.roomId)?.handleInputs(conn.playerId, msg.inputs);
       if (!result || !result.ok) strike(conn, 'bad_message', result && !result.ok ? result.reason : 'Room not found.');
     });
     ws.on('close', () => {
       if (conn.helloTimer) clearTimeout(conn.helloTimer);
       conns.delete(conn);
-      if (conn.roomId === null || conn.playerId === null) return;
-      const k = key(conn.roomId, conn.playerId);
-      // A newer connection may already own this player (session takeover).
-      if (byPlayer.get(k) !== conn) return;
-      byPlayer.delete(k);
-      rooms.get(conn.roomId)?.detach(conn.playerId, Date.now());
+      if (closing) return;
+      if (conn.accountId === null || conn.roomId === null || conn.playerId === null) return;
+      // A newer connection may already own this account (session takeover).
+      if (byAccount.get(conn.accountId) !== conn) return;
+      byAccount.delete(conn.accountId);
+      const left = rooms.get(conn.roomId)?.detach(conn.playerId, Date.now());
+      if (left) {
+        save([left]);
+        touch(left.accountId);
+      }
       log('leave', { room: conn.roomId, id: conn.playerId });
     });
   }
@@ -238,6 +316,8 @@ export async function startGameServer(options: ServerOptions): Promise<GameServe
   }, Math.round(1000 / tickHz));
 
   const sweepTimer = setInterval(() => rooms.sweep(Date.now()), options.sweepMs ?? 1000);
+  // Periodic save bounds what a crash can lose.
+  const autosaveTimer = setInterval(() => save(rooms.entries()), options.autosaveMs ?? 30_000);
   const heartbeat = setInterval(() => {
     for (const conn of conns) {
       if (!conn.alive) {
@@ -263,9 +343,12 @@ export async function startGameServer(options: ServerOptions): Promise<GameServe
       for (const conn of conns) conn.ws.terminate();
     },
     close() {
+      closing = true;
       clearInterval(simTimer);
       clearInterval(sweepTimer);
+      clearInterval(autosaveTimer);
       clearInterval(heartbeat);
+      save(rooms.entries());
       for (const conn of conns) {
         if (conn.helloTimer) clearTimeout(conn.helloTimer);
         conn.ws.terminate();

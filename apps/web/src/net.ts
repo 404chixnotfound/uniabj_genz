@@ -1,7 +1,8 @@
 /** Browser WebSocket client: join, resume after drops, and stop retrying when it is pointless. */
 import {
-  PROTOCOL_VERSION, TOKEN_PATTERN, parseServerMessage, type ErrorCode, type InputCmd, type SnapMessage, type WelcomeMessage,
+  PROTOCOL_VERSION, parseServerMessage, type ErrorCode, type InputCmd, type SnapMessage, type WelcomeMessage,
 } from '../../../packages/shared/src/protocol.ts';
+import type { Account } from './account.ts';
 
 export type NetStatus = 'connecting' | 'online' | 'reconnecting' | 'solo' | 'closed';
 
@@ -16,41 +17,22 @@ export interface Net {
   close(): void;
 }
 
-const SESSION_KEY = 'genz.session.v1';
 const RETRY_DELAYS_MS = [300, 1000, 2000, 4000, 8000];
 const ATTEMPT_TIMEOUT_MS = 4000;
 /** Without ever connecting, give up after this many attempts and play alone. */
 const SOLO_AFTER_ATTEMPTS = 3;
+/** A rejected session is replaced once; rejected again means signing in is not working. */
+const MAX_UNAUTHORIZED = 2;
 /** Errors after which reconnecting would not help. */
 const FATAL: ReadonlySet<ErrorCode> = new Set(['room_full', 'too_many_rooms', 'bad_version', 'kicked', 'replaced']);
 
-function loadToken(room: string): string | null {
-  try {
-    const saved: unknown = JSON.parse(sessionStorage.getItem(SESSION_KEY) ?? 'null');
-    if (typeof saved === 'object' && saved !== null) {
-      const { room: savedRoom, token } = saved as Record<string, unknown>;
-      if (savedRoom === room && typeof token === 'string' && TOKEN_PATTERN.test(token)) return token;
-    }
-  } catch {
-    // Storage unavailable: join as a new player.
-  }
-  return null;
-}
-
-function saveToken(room: string, token: string): void {
-  try {
-    sessionStorage.setItem(SESSION_KEY, JSON.stringify({ room, token }));
-  } catch {
-    // Resuming after a reload will not work; everything else does.
-  }
-}
-
-export function createNet(url: string, room: string, name: string | null, handlers: NetHandlers): Net {
+export function createNet(url: string, room: string, name: string | null, account: Account, handlers: NetHandlers): Net {
   let socket: WebSocket | null = null;
   let attempts = 0;
   let everConnected = false;
   let fatal = false;
   let stopped = false;
+  let unauthorized = 0;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
   const retry = () => {
@@ -67,6 +49,14 @@ export function createNet(url: string, room: string, name: string | null, handle
   const connect = () => {
     if (stopped) return;
     handlers.onStatus(everConnected ? 'reconnecting' : 'connecting', everConnected ? 'Reconnecting…' : 'Connecting…');
+    void account.get().then((session) => {
+      if (stopped) return;
+      if (session === null) return retry(); // No server to create an account with.
+      open(session);
+    });
+  };
+
+  const open = (session: string) => {
     let ws: WebSocket;
     try {
       ws = new WebSocket(url);
@@ -78,7 +68,7 @@ export function createNet(url: string, room: string, name: string | null, handle
     const stuck = setTimeout(() => ws.close(), ATTEMPT_TIMEOUT_MS);
     ws.onopen = () => {
       clearTimeout(stuck);
-      ws.send(JSON.stringify({ t: 'hello', v: PROTOCOL_VERSION, room, name, token: loadToken(room) }));
+      ws.send(JSON.stringify({ t: 'hello', v: PROTOCOL_VERSION, room, name, session }));
     };
     ws.onmessage = (event) => {
       if (typeof event.data !== 'string') return;
@@ -88,11 +78,17 @@ export function createNet(url: string, room: string, name: string | null, handle
       if (msg.t === 'welcome') {
         everConnected = true;
         attempts = 0;
-        saveToken(room, msg.token);
+        unauthorized = 0;
         handlers.onWelcome(msg);
         handlers.onStatus('online', msg.resumed ? 'Reconnected.' : 'Connected.');
       } else if (msg.t === 'snap') {
         handlers.onSnapshot(msg);
+      } else if (msg.code === 'unauthorized') {
+        account.reset(); // The next attempt gets a fresh guest account.
+        if (++unauthorized >= MAX_UNAUTHORIZED) {
+          fatal = true;
+          handlers.onStatus('closed', 'Could not sign in. Reload the page to try again.');
+        }
       } else if (FATAL.has(msg.code)) {
         fatal = true;
         handlers.onStatus('closed', msg.message);
