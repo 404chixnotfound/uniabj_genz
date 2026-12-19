@@ -1,0 +1,2864 @@
+diff --git a/README.md b/README.md
+index 9ab4e73..ceda2e4 100644
+--- a/README.md
++++ b/README.md
+@@ -1,6 +1,6 @@
+ # GEN Z (Phase 0 prototype)
+ 
+-Third-person browser greybox with a small authoritative multiplayer room. **The map is a fictional development fixture, not a campus map.**
++Third-person browser greybox with a small authoritative multiplayer room and a single-player life-sim slice (needs, XP, coins, bag, shop, jobs, save/load). **The map is a fictional development fixture, not a campus map.**
+ 
+ ## Run
+ Single-player: open `dist/index.html` in a browser (after a build). No server needed.
+@@ -37,21 +37,28 @@ never commit it. Dev mode generates one and stores it in the local database.
+ WASD move, Shift run, Space jump, E use, drag to look. Keys, sensitivity and graphics are in Settings.
+ Touch devices get a movement stick and Run/Use/Jump buttons.
+ 
++## Life-sim slice (single-player, local)
++Walk to the glowing cubes and press E: rest on the bench, wash at the standpipe, sleep in the bed (small room), sort crates for coins,
++buy food and soap at the shop. **Bag** shows items, the coin ledger and why XP changed. The game saves in this browser
++(`genz.save.v1`); Settings has "New game (erase save)". Balance lives in `apps/web/content/life.dev.json` and is placeholder data.
++Works with or without the server, but the state is local and **not server-verified**. See ADR 0007.
++
+ ## Layout
+     apps/web              browser client; content/world.dev.json holds the map
+     apps/game-server      authoritative room server (HTTP + WebSocket)
+     packages/shared       world schema, network protocol and validation
+-    packages/game-core    movement, camera, interaction, prediction, interpolation (no DOM)
++    packages/game-core    movement, camera, interaction, prediction, interpolation, life-sim rules and save format (no DOM)
+     docs/                 architecture decisions and roadmap
+ 
+ `apps/api` is added when its milestone starts.
+ 
+ ## Known limitations
+ - Multiplayer is early: guest accounts only (no email, social login or recovery; lose browser data = lose the guest),
+-  position and name persist, nothing else does. No player collision, everyone in a room sees everyone. ADR 0005, 0006. No economy, audio, vehicles or payments.
++  position and name persist, nothing else does. No player collision, everyone in a room sees everyone. ADR 0005, 0006. Audio, vehicles and payments do not exist; the economy is local only (ADR 0007).
+ - Temporary box renderer (ADR 0001). No physics engine, art assets, LOD, culling or instancing.
+ - Collision uses axis-aligned boxes only.
+ - Multiplayer verified with two headless Chromium pages on one machine only. Not tested over real networks, on
+   real phones, Safari or Firefox. No latency, packet-loss or load testing. No performance targets set.
+ - FPS readout is local only; nothing is sent anywhere.
+-- No lockfile yet. Lint and CI are configured but have never run.
++- Life-sim balance is untuned placeholder data; saves are local and editable by the player (ADR 0007).
++- No lockfile yet. CI has never run (lint, typecheck, boundaries, tests and build pass locally).
+diff --git a/apps/web/content/life.dev.json b/apps/web/content/life.dev.json
+new file mode 100644
+index 0000000..5c5a998
+--- /dev/null
++++ b/apps/web/content/life.dev.json
+@@ -0,0 +1,195 @@
++{
++  "version": 1,
++  "status": "DEV PLACEHOLDER BALANCE. Not final, not real-world prices, not tuned. Edit freely.",
++  "currency": {
++    "name": "Coins"
++  },
++  "startingCoins": 60,
++  "needs": {
++    "start": {
++      "hygiene": 80,
++      "hunger": 80,
++      "happiness": 70,
++      "energy": 90,
++      "health": 100
++    },
++    "decayPerMinute": {
++      "hygiene": 0.6,
++      "hunger": 1.0,
++      "happiness": 0.5,
++      "energy": 0.7
++    },
++    "health": {
++      "lossPerMinute": 1.5,
++      "recoverPerMinute": 0.8,
++      "recoverAbove": 50
++    }
++  },
++  "xp": {
++    "levels": [
++      0,
++      100,
++      250,
++      450,
++      700,
++      1000,
++      1400,
++      1900,
++      2500,
++      3200
++    ],
++    "maxDebt": 100,
++    "diminish": {
++      "windowSec": 600,
++      "step": 0.25,
++      "floor": 0
++    },
++    "wellbeing": {
++      "intervalSec": 60,
++      "goodAtOrAbove": 50,
++      "criticalAtOrBelow": 10,
++      "reward": 1,
++      "penalty": 1,
++      "hourlyCap": 30
++    }
++  },
++  "inventory": {
++    "slots": 8
++  },
++  "ledger": {
++    "maxEntries": 200
++  },
++  "items": [
++    {
++      "id": "bread",
++      "name": "Bread",
++      "stackMax": 10,
++      "use": {
++        "needs": {
++          "hunger": 30
++        },
++        "xp": 1
++      }
++    },
++    {
++      "id": "water",
++      "name": "Water",
++      "stackMax": 10,
++      "use": {
++        "needs": {
++          "hunger": 6,
++          "happiness": 3
++        },
++        "xp": 0
++      }
++    },
++    {
++      "id": "snack",
++      "name": "Snack",
++      "stackMax": 10,
++      "use": {
++        "needs": {
++          "hunger": 12,
++          "happiness": 8
++        },
++        "xp": 1
++      }
++    },
++    {
++      "id": "soap",
++      "name": "Soap",
++      "stackMax": 5,
++      "use": {
++        "needs": {
++          "hygiene": 35
++        },
++        "xp": 1
++      }
++    }
++  ],
++  "shops": [
++    {
++      "id": "corner-shop",
++      "name": "Corner shop (DEV fixture)",
++      "stock": [
++        {
++          "item": "bread",
++          "price": 15
++        },
++        {
++          "item": "water",
++          "price": 5
++        },
++        {
++          "item": "snack",
++          "price": 10
++        },
++        {
++          "item": "soap",
++          "price": 12
++        }
++      ]
++    }
++  ],
++  "activities": [
++    {
++      "id": "rest",
++      "label": "Rest on bench",
++      "reason": "Rested on the bench",
++      "durationSec": 10,
++      "cooldownSec": 20,
++      "needs": {
++        "energy": 10,
++        "happiness": 8
++      },
++      "minNeeds": {},
++      "pay": 0,
++      "xp": 1
++    },
++    {
++      "id": "sleep",
++      "label": "Sleep",
++      "reason": "Slept in bed",
++      "durationSec": 20,
++      "cooldownSec": 60,
++      "needs": {
++        "energy": 60,
++        "hunger": -6
++      },
++      "minNeeds": {},
++      "pay": 0,
++      "xp": 2
++    },
++    {
++      "id": "wash-up",
++      "label": "Wash up",
++      "reason": "Washed up",
++      "durationSec": 8,
++      "cooldownSec": 30,
++      "needs": {
++        "hygiene": 25
++      },
++      "minNeeds": {},
++      "pay": 0,
++      "xp": 1
++    },
++    {
++      "id": "sort-crates",
++      "label": "Sort crates",
++      "reason": "Worked sorting crates",
++      "durationSec": 20,
++      "cooldownSec": 45,
++      "needs": {
++        "energy": -12,
++        "hunger": -8,
++        "hygiene": -6
++      },
++      "minNeeds": {
++        "energy": 20,
++        "hunger": 15
++      },
++      "pay": 40,
++      "xp": 6
++    }
++  ]
++}
+diff --git a/apps/web/content/world.dev.json b/apps/web/content/world.dev.json
+index 110a92a..01ff282 100644
+--- a/apps/web/content/world.dev.json
++++ b/apps/web/content/world.dev.json
+@@ -488,6 +488,36 @@
+         0.24
+       ],
+       "solid": false
++    },
++    {
++      "id": "tap-a",
++      "x": 6,
++      "z": -14,
++      "width": 0.5,
++      "depth": 0.5,
++      "height": 1.1,
++      "base": 0,
++      "color": [
++        0.25,
++        0.55,
++        0.85
++      ],
++      "solid": true
++    },
++    {
++      "id": "bed-a",
++      "x": -21,
++      "z": -20.5,
++      "width": 1.6,
++      "depth": 2.6,
++      "height": 0.5,
++      "base": 0,
++      "color": [
++        0.75,
++        0.3,
++        0.3
++      ],
++      "solid": true
+     }
+   ],
+   "interactables": [
+@@ -497,23 +527,67 @@
+       "z": 2,
+       "radius": 2.2,
+       "prompt": "Read notice board",
+-      "message": "Development greybox. This layout is fictional, not a campus map."
++      "message": "Development greybox. Fictional layout, not a campus map. Coins, prices and balance are dev placeholders."
+     },
+     {
+       "id": "bench",
+       "x": 6,
+       "z": 4,
+       "radius": 2,
+-      "prompt": "Look at bench",
+-      "message": "Resting is not built yet. Needs system comes in Phase 2."
++      "prompt": "Rest on bench",
++      "message": "A bench.",
++      "action": {
++        "type": "activity",
++        "id": "rest"
++      }
+     },
+     {
+       "id": "shop",
+       "x": 14,
+       "z": 8.5,
+       "radius": 2.2,
+-      "prompt": "Check shop",
+-      "message": "Shop is closed. No economy in this prototype."
++      "prompt": "Open shop",
++      "message": "Corner shop (dev fixture).",
++      "action": {
++        "type": "shop",
++        "id": "corner-shop"
++      }
++    },
++    {
++      "id": "crates",
++      "x": 8,
++      "z": 16.5,
++      "radius": 2.2,
++      "prompt": "Sort crates (work)",
++      "message": "Crates to sort.",
++      "action": {
++        "type": "activity",
++        "id": "sort-crates"
++      }
++    },
++    {
++      "id": "tap",
++      "x": 6,
++      "z": -12.4,
++      "radius": 2,
++      "prompt": "Wash up",
++      "message": "A standpipe.",
++      "action": {
++        "type": "activity",
++        "id": "wash-up"
++      }
++    },
++    {
++      "id": "bed",
++      "x": -18.5,
++      "z": -19.5,
++      "radius": 2.6,
++      "prompt": "Sleep",
++      "message": "A bed.",
++      "action": {
++        "type": "activity",
++        "id": "sleep"
++      }
+     }
+   ]
+ }
+diff --git a/apps/web/index.html b/apps/web/index.html
+index 7e35731..317dcf4 100644
+--- a/apps/web/index.html
++++ b/apps/web/index.html
+@@ -3,16 +3,20 @@
+ <head>
+ <meta charset="utf-8">
+ <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+-<title>GEN Z Greybox</title>
++<title>GEN Z</title>
+ <style>/*STYLE*/</style>
+ </head>
+ <body>
+ <canvas id="view" aria-label="3D game view. Drag to look around."></canvas>
+ <header>
+   <div><strong>GEN Z</strong> <span id="world-name"></span><br><span id="perf">measuring…</span></div>
+-  <button id="open-menu" type="button">Settings</button>
++  <div class="actions"><button id="open-bag" type="button">Bag</button><button id="open-menu" type="button">Settings</button></div>
+ </header>
+-<p id="help">Move: WASD · Run: Shift · Jump: Space · Use: E · Drag: look (default keys)</p>
++<aside id="life" aria-label="Character status"></aside>
++<div id="doing" role="status" hidden></div>
++<ul id="feed" aria-label="Recent changes" aria-live="polite"></ul>
++<div id="savestate" role="status"></div>
++<p id="help">Move: WASD · Run: Shift · Jump: Space · Use: E · Drag: look · Bag button: items and history (default keys)</p>
+ <div id="net" role="status"></div>
+ <ul id="players" aria-label="Players online"></ul>
+ <div id="prompt" role="status" hidden></div>
+@@ -26,6 +30,8 @@
+     <button id="touch-jump" type="button">Jump</button>
+   </div>
+ </div>
++<dialog id="bag"></dialog>
++<dialog id="shop"></dialog>
+ <dialog id="menu">
+   <form method="dialog">
+     <h2>Settings</h2>
+@@ -36,6 +42,7 @@
+     <p>Keys (tap one to change)</p>
+     <div id="bindings"></div>
+     <button id="reset" type="button">Reset defaults</button>
++    <button id="new-game" type="button">New game (erase save)</button>
+     <button>Close</button>
+   </form>
+ </dialog>
+diff --git a/apps/web/src/hud.ts b/apps/web/src/hud.ts
+new file mode 100644
+index 0000000..3086fc6
+--- /dev/null
++++ b/apps/web/src/hud.ts
+@@ -0,0 +1,118 @@
++/** Heads-up display: level, XP, coins, needs, activity progress and a short feed of what just changed. */
++import { NEEDS, type LifeConfig, type Need } from '../../../packages/shared/src/life-config.ts';
++import { summarize, type LifeState } from '../../../packages/game-core/src/life.ts';
++import { needLabel } from '../../../packages/game-core/src/needs.ts';
++
++const el = (id: string) => document.getElementById(id)!;
++const FEED_MAX = 5;
++const FEED_MS = 6000;
++
++export type Tone = 'gain' | 'loss' | 'warn' | 'info';
++
++export function createHud(config: LifeConfig) {
++  const root = el('life');
++  const bar = () => {
++    const track = document.createElement('div');
++    track.className = 'bar';
++    const fill = document.createElement('i');
++    track.append(fill);
++    return { track, fill };
++  };
++  const row = (className: string) => {
++    const r = document.createElement('div');
++    r.className = className;
++    return r;
++  };
++
++  const level = row('level');
++  const levelText = document.createElement('span');
++  const xpBar = bar();
++  const xpText = document.createElement('span');
++  level.append(levelText, xpBar.track, xpText);
++  const debt = row('debt');
++  debt.hidden = true;
++  const wallet = row('wallet');
++  const walletLabel = document.createElement('span');
++  walletLabel.textContent = config.currency.name;
++  const walletValue = document.createElement('b');
++  wallet.append(walletLabel, walletValue);
++
++  const meters = new Map<Need, { box: HTMLElement; fill: HTMLElement; value: HTMLElement }>();
++  const meterBox = document.createElement('div');
++  meterBox.className = 'meters';
++  for (const need of NEEDS) {
++    const box = row('meter');
++    box.setAttribute('role', 'meter');
++    box.setAttribute('aria-label', needLabel(need));
++    box.setAttribute('aria-valuemin', '0');
++    box.setAttribute('aria-valuemax', '100');
++    const label = document.createElement('span');
++    label.textContent = needLabel(need);
++    const b = bar();
++    const value = document.createElement('span');
++    value.className = 'n';
++    box.append(label, b.track, value);
++    meterBox.append(box);
++    meters.set(need, { box, fill: b.fill, value });
++  }
++  root.replaceChildren(level, debt, wallet, meterBox);
++
++  const doing = el('doing');
++  const doingText = document.createElement('span');
++  const doingBar = bar();
++  doing.replaceChildren(doingText, doingBar.track);
++  const feed = el('feed');
++  const lines: { node: HTMLElement; left: number }[] = [];
++  let key = '';
++
++  return {
++    render(state: LifeState) {
++      const s = summarize(state, config);
++      const critical = config.xp.wellbeing.criticalAtOrBelow;
++      const parts = [s.level, s.into, s.needed, s.debt, s.coins, ...NEEDS.map((n) => Math.round(state.needs[n]))];
++      const next = parts.join('|');
++      if (next === key) return;
++      key = next;
++      levelText.textContent = `Lv ${s.level}`;
++      xpBar.fill.style.width = `${s.needed === null ? 100 : Math.min(100, (s.into / s.needed) * 100)}%`;
++      xpText.textContent = s.needed === null ? `${s.xp} XP` : `${s.into}/${s.needed} XP`;
++      debt.hidden = s.debt === 0;
++      debt.textContent = `XP debt: ${s.debt} (new XP pays it off first)`;
++      walletValue.textContent = String(s.coins);
++      for (const need of NEEDS) {
++        const m = meters.get(need)!;
++        const v = Math.round(state.needs[need]);
++        m.fill.style.width = `${v}%`;
++        m.value.textContent = v <= critical ? `${v} !` : String(v);
++        m.box.classList.toggle('low', v <= critical);
++        m.box.setAttribute('aria-valuenow', String(v));
++      }
++    },
++    /** Progress of the running activity, or null to hide it. */
++    activity(label: string | null, remainingSec = 0, fraction = 0) {
++      doing.hidden = label === null;
++      if (label === null) return;
++      doingText.textContent = `${label} · ${Math.ceil(remainingSec)} s · move to cancel`;
++      doingBar.fill.style.width = `${Math.min(100, Math.max(0, fraction * 100))}%`;
++    },
++    push(text: string, tone: Tone) {
++      const node = document.createElement('li');
++      node.className = tone;
++      node.textContent = text;
++      feed.append(node);
++      lines.push({ node, left: FEED_MS });
++      while (lines.length > FEED_MAX) lines.shift()!.node.remove();
++    },
++    tick(ms: number) {
++      for (let i = lines.length - 1; i >= 0; i--) {
++        const line = lines[i]!;
++        line.left -= ms;
++        if (line.left <= 0) {
++          line.node.remove();
++          lines.splice(i, 1);
++        }
++      }
++    },
++  };
++}
++export type Hud = ReturnType<typeof createHud>;
+diff --git a/apps/web/src/life-session.ts b/apps/web/src/life-session.ts
+new file mode 100644
+index 0000000..d5d53b3
+--- /dev/null
++++ b/apps/web/src/life-session.ts
+@@ -0,0 +1,190 @@
++/** Owns the single-player life state in the browser: runs the rules, feeds the HUD, saves and loads. */
++import type { Interactable } from '../../../packages/shared/src/world.ts';
++import type { LifeConfig } from '../../../packages/shared/src/life-config.ts';
++import {
++  advance, buyItem, cancelActivity, describeEvent, newLife, startActivity, summarize, useItem,
++  type ActionResult, type LifeEvent, type LifeState,
++} from '../../../packages/game-core/src/life.ts';
++import { parseLifeSave, serializeLife } from '../../../packages/game-core/src/save.ts';
++import { createHud, type Tone } from './hud.ts';
++import { createPanels } from './panels.ts';
++import { SAVE_KEY, backUpUnreadable, clearSave, readSave, writeSave } from './save.ts';
++
++const el = (id: string) => document.getElementById(id)!;
++const AUTOSAVE_MS = 15_000;
++const STARTUP_GRACE_MS = 2000;
++/// Same cap as the movement loop: a background tab does not catch up a long gap.
++const MAX_FRAME_SEC = 0.25;
++
++export interface FrameInput {
++  ms: number;
++  /** False while a dialog is open or the connection is not ready: nothing advances. */
++  running: boolean;
++  /** The player is pushing the movement controls. */
++  moving: boolean;
++  nearby: Interactable | null;
++  /** The use key or button was pressed this frame. */
++  interact: boolean;
++}
++export interface FrameOutput {
++  prompt: string | null;
++  message: string | null;
++}
++
++const toneOf = (e: LifeEvent): Tone => {
++  if (e.kind === 'warn') return 'warn';
++  if (e.kind === 'xp' || e.kind === 'cash') return e.delta > 0 ? 'gain' : 'loss';
++  return 'info';
++};
++
++export function createLifeSession(config: LifeConfig, onDialogOpen: () => void) {
++  const hud = createHud(config);
++  let state: LifeState = newLife(config);
++  let notice = '';
++
++  const loaded = readSave();
++  if (loaded.kind === 'data') {
++    const parsed = parseLifeSave(loaded.data, config);
++    if (parsed) state = parsed;
++    else {
++      backUpUnreadable();
++      notice = 'Your saved game could not be read, so a new one was started. The old data was kept as a backup.';
++    }
++  } else if (loaded.kind === 'corrupt') {
++    backUpUnreadable();
++    notice = 'Your saved game could not be read, so a new one was started. The old data was kept as a backup.';
++  }
++
++  // Another tab writing the same save would silently overwrite this one, so the older tab stops saving.
++  // A reload makes the dying page write its last save just as this page starts; that event must not lock us.
++  const bornAt = performance.now();
++  let locked = false;
++  window.addEventListener('storage', (e) => {
++    if (e.key !== SAVE_KEY || locked || performance.now() - bornAt < STARTUP_GRACE_MS) return;
++    locked = true;
++    el('savestate').textContent = 'This game is open in another tab. This tab will not save.';
++  });
++
++  const save = () => {
++    if (locked) return;
++    if (!writeSave(serializeLife(state))) el('savestate').textContent = 'Could not save: browser storage is unavailable or full.';
++  };
++  let sinceSave = 0;
++  document.addEventListener('visibilitychange', () => document.visibilityState === 'hidden' && save());
++  window.addEventListener('pagehide', save);
++
++  const show = (events: readonly LifeEvent[]) => {
++    for (const e of events) hud.push(describeEvent(e, config.currency.name), toneOf(e));
++    // Anything that changed money, items or XP is worth keeping right away.
++    if (events.some((e) => e.kind === 'cash' || e.kind === 'xp' || e.kind === 'item')) save();
++  };
++  const apply = (result: ActionResult): ActionResult => {
++    if (result.ok) {
++      state = result.state;
++      show(result.events);
++    } else {
++      hud.push(result.message, 'warn');
++    }
++    return result;
++  };
++
++  const panels = createPanels(config, onDialogOpen, {
++    state: () => state,
++    buy: (shopId, itemId, qty) => {
++      const result = buyItem(state, config, shopId, itemId, qty);
++      if (result.ok) {
++        state = result.state;
++        show(result.events);
++      }
++      return result;
++    },
++    use: (itemId) => {
++      const result = useItem(state, config, itemId);
++      if (result.ok) {
++        state = result.state;
++        show(result.events);
++      }
++      return result;
++    },
++  });
++  el('open-bag').onclick = () => panels.openBag();
++
++  el('new-game').onclick = () => {
++    if (!confirm('Erase this character and start a new game? This cannot be undone.')) return;
++    clearSave();
++    state = newLife(config);
++    locked = false;
++    el('savestate').textContent = '';
++    panels.closeAll();
++    save();
++    hud.push('New game started.', 'info');
++  };
++
++  let doingAt: string | null = null;
++  const publish = () => {
++    // Read-only snapshot for automated browser checks.
++    const s = summarize(state, config);
++    el('view').dataset.life = JSON.stringify({
++      t: state.t, coins: s.coins, level: s.level, xp: s.xp, debt: s.debt, doing: state.doing?.activity ?? null,
++      needs: Object.fromEntries(Object.entries(state.needs).map(([k, v]) => [k, Math.round(v)])),
++      items: state.inventory,
++    });
++  };
++
++  if (notice) hud.push(notice, 'warn');
++  else if (state.t > 0) hud.push('Saved game loaded.', 'info');
++  save();
++
++  return {
++    isPaused: () => panels.isOpen(),
++    frame(input: FrameInput): FrameOutput {
++      const out: FrameOutput = { prompt: null, message: null };
++      hud.tick(input.ms);
++
++      if (input.running) {
++        const result = advance(state, Math.min(input.ms / 1000, MAX_FRAME_SEC), config);
++        state = result.state;
++        show(result.events);
++        sinceSave += input.ms;
++        if (sinceSave >= AUTOSAVE_MS) {
++          sinceSave = 0;
++          save();
++        }
++      }
++
++      // Walking away from the spot, or any movement, abandons the activity without reward.
++      if (state.doing && (input.moving || input.nearby?.id !== doingAt)) {
++        apply(cancelActivity(state));
++        doingAt = null;
++      }
++
++      const near = input.nearby;
++      if (state.doing) {
++        const def = config.activities.find((a) => a.id === state.doing!.activity)!;
++        const remaining = state.doing.endsAt - state.t - state.acc;
++        hud.activity(def.label, Math.max(0, remaining), 1 - remaining / def.durationSec);
++      } else {
++        hud.activity(null);
++        if (near) out.prompt = near.prompt;
++      }
++
++      if (input.interact && near && input.running && !state.doing) {
++        const action = near.action;
++        if (action?.type === 'activity') {
++          if (apply(startActivity(state, config, action.id)).ok) doingAt = near.id;
++        } else if (action?.type === 'shop') {
++          panels.openShop(action.id);
++        } else {
++          out.message = near.message;
++        }
++      }
++
++      hud.render(state);
++      publish();
++      return out;
++    },
++    /** For tests and later server hand-off: the current serialisable snapshot. */
++    snapshot: () => serializeLife(state),
++  };
++}
++export type LifeSession = ReturnType<typeof createLifeSession>;
+diff --git a/apps/web/src/main.ts b/apps/web/src/main.ts
+index 482cd90..3ecdb52 100644
+--- a/apps/web/src/main.ts
++++ b/apps/web/src/main.ts
+@@ -1,4 +1,5 @@
+ import { parseWorld, type Vec3 } from '../../../packages/shared/src/world.ts';
++import { parseLifeConfig } from '../../../packages/shared/src/life-config.ts';
+ import { DEFAULT_ROOM, type InputCmd, type SnapPlayer } from '../../../packages/shared/src/protocol.ts';
+ import { cameraPosition } from '../../../packages/game-core/src/camera.ts';
+ import { sampleTrack, type TrackSample } from '../../../packages/game-core/src/interpolation.ts';
+@@ -6,8 +7,10 @@ import { findInteractable } from '../../../packages/game-core/src/interaction.ts
+ import { FIXED_DT, spawnPlayer, stepPlayer, type PlayerState } from '../../../packages/game-core/src/movement.ts';
+ import { Predictor } from '../../../packages/game-core/src/prediction.ts';
+ import content from '../content/world.dev.json';
++import lifeContent from '../content/life.dev.json';
+ import { createAccount } from './account.ts';
+ import { createInput } from './input.ts';
++import { createLifeSession } from './life-session.ts';
+ import { createMenu } from './menu.ts';
+ import { createNet, type Net, type NetStatus } from './net.ts';
+ import { createRenderer, type DrawBox } from './renderer.ts';
+@@ -40,9 +43,11 @@ function start() {
+   const canvas = el('view') as HTMLCanvasElement;
+   const renderer = createRenderer(canvas);
+   const settings = loadSettings();
+-  let isMenuOpen = () => false;
+-  const input = createInput(canvas, settings, () => isMenuOpen());
+-  isMenuOpen = createMenu(settings, () => input.reset()).isOpen;
++  let isPaused = () => false;
++  const input = createInput(canvas, settings, () => isPaused());
++  const menu = createMenu(settings, () => input.reset());
++  const life = createLifeSession(parseLifeConfig(lifeContent, world), () => input.reset());
++  isPaused = () => menu.isOpen() || life.isPaused();
+   const telemetry = createTelemetry((text) => (el('perf').textContent = text));
+   const staticBoxes: DrawBox[] = worldBoxes(world);
+ 
+@@ -136,7 +141,8 @@ function start() {
+     pitch = Math.min(1.25, Math.max(0.02, pitch + look.y * 0.004 * settings.sensitivity));
+ 
+     // While connecting, reconnecting or closed the player stands still rather than drifting from the server.
+-    const simulate = !isMenuOpen() && (mode === 'solo' || mode === 'online');
++    const paused = isPaused();
++    const simulate = !paused && (mode === 'solo' || mode === 'online');
+     if (simulate) {
+       // Cap catch-up so a background tab does not simulate a huge jump.
+       accumulator += Math.min(ms / 1000, 0.25);
+@@ -165,11 +171,19 @@ function start() {
+     }
+ 
+     const nearby = findInteractable(player.x, player.z, world.interactables);
++    const held = input.move();
++    const out = life.frame({
++      ms,
++      running: simulate,
++      moving: Math.hypot(held.forward, held.strafe) > 0.1,
++      nearby,
++      interact: input.takeInteract(),
++    });
+     const prompt = el('prompt');
+-    prompt.hidden = !nearby;
+-    if (nearby) prompt.textContent = nearby.prompt;
+-    if (input.takeInteract() && nearby) {
+-      el('message').textContent = nearby.message;
++    prompt.hidden = out.prompt === null;
++    if (out.prompt !== null) prompt.textContent = out.prompt;
++    if (out.message !== null) {
++      el('message').textContent = out.message;
+       messageTimer = 4000;
+     }
+     messageTimer -= ms;
+diff --git a/apps/web/src/panels.ts b/apps/web/src/panels.ts
+new file mode 100644
+index 0000000..08a682c
+--- /dev/null
++++ b/apps/web/src/panels.ts
+@@ -0,0 +1,154 @@
++/** Shop and bag dialogs. They only ask the session to act; prices, rules and results come from game-core. */
++import type { ItemDef, LifeConfig, NeedDelta } from '../../../packages/shared/src/life-config.ts';
++import { summarize, type ActionResult, type LifeState } from '../../../packages/game-core/src/life.ts';
++import { balanceOf } from '../../../packages/game-core/src/ledger.ts';
++import { countOf, slotsUsed } from '../../../packages/game-core/src/inventory.ts';
++import { needLabel } from '../../../packages/game-core/src/needs.ts';
++
++const el = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
++const LIST_MAX = 12;
++
++export interface PanelApi {
++  state(): LifeState;
++  buy(shopId: string, itemId: string, qty: number): ActionResult;
++  use(itemId: string): ActionResult;
++}
++
++function h<K extends keyof HTMLElementTagNameMap>(tag: K, text = '', className = ''): HTMLElementTagNameMap[K] {
++  const node = document.createElement(tag);
++  node.textContent = text; // Always textContent: names and reasons are data, never markup.
++  if (className) node.className = className;
++  return node;
++}
++
++const effectText = (needs: NeedDelta) =>
++  Object.entries(needs).map(([n, d]) => `${needLabel(n as never)} ${d! > 0 ? '+' : ''}${d}`).join(', ');
++
++export function createPanels(config: LifeConfig, onOpen: () => void, api: PanelApi) {
++  const shop = el<HTMLDialogElement>('shop');
++  const bag = el<HTMLDialogElement>('bag');
++  let shopId: string | null = null;
++
++  const itemOf = (id: string): ItemDef => config.items.find((i) => i.id === id)!;
++
++  const drawShop = (message = '') => {
++    const def = config.shops.find((s) => s.id === shopId);
++    if (!def) return;
++    const state = api.state();
++    const coins = balanceOf(state.ledger);
++    const list = h('ul', '', 'rows');
++    for (const entry of def.stock) {
++      const item = itemOf(entry.item);
++      const li = h('li');
++      const info = h('span', item.name);
++      if (item.use) info.append(h('small', ` ${effectText(item.use.needs)}`));
++      const buy = h('button', `Buy ${entry.price}`);
++      buy.type = 'button';
++      buy.disabled = coins < entry.price;
++      if (buy.disabled) buy.title = `Not enough ${config.currency.name}`;
++      buy.onclick = () => {
++        const result = api.buy(def.id, entry.item, 1);
++        drawShop(result.ok ? `Bought ${item.name}.` : result.message);
++      };
++      li.append(info, buy);
++      list.append(li);
++    }
++    const status = h('p', message, 'status');
++    status.setAttribute('role', 'status');
++    const close = h('button', 'Close');
++    close.value = 'close';
++    const form = document.createElement('form');
++    form.method = 'dialog';
++    form.append(close);
++    shop.replaceChildren(
++      h('h2', def.name),
++      h('p', `${config.currency.name}: ${coins} · Bag: ${slotsUsed(state.inventory, config.items)}/${config.inventory.slots} slots`),
++      list,
++      status,
++      h('p', 'Dev fixture. Prices are placeholders. Coins are virtual game currency, not money.', 'note'),
++      form,
++    );
++  };
++
++  const drawBag = (message = '') => {
++    const state = api.state();
++    const s = summarize(state, config);
++
++    const items = h('ul', '', 'rows');
++    const owned = config.items.filter((i) => countOf(state.inventory, i.id) > 0);
++    if (owned.length === 0) items.append(h('li', 'Empty. Buy food and soap at the shop.'));
++    for (const item of owned) {
++      const li = h('li');
++      const info = h('span', `${item.name} ×${countOf(state.inventory, item.id)}`);
++      if (item.use) info.append(h('small', ` ${effectText(item.use.needs)}`));
++      li.append(info);
++      if (item.use) {
++        const use = h('button', 'Use');
++        use.type = 'button';
++        use.onclick = () => {
++          const result = api.use(item.id);
++          drawBag(result.ok ? `Used ${item.name}.` : result.message);
++        };
++        li.append(use);
++      }
++      items.append(li);
++    }
++
++    const cash = h('ul', '', 'rows ledger');
++    const entries = state.ledger.entries.slice(-LIST_MAX).reverse();
++    for (const e of entries) {
++      const li = h('li');
++      li.append(h('span', e.reason), h('span', `${e.amount > 0 ? '+' : ''}${e.amount} → ${e.balance}`, e.amount > 0 ? 'gain' : 'loss'));
++      cash.append(li);
++    }
++
++    const xp = h('ul', '', 'rows ledger');
++    if (state.xp.log.length === 0) xp.append(h('li', 'No XP changes yet.'));
++    for (const e of state.xp.log.slice(-LIST_MAX).reverse()) {
++      const li = h('li');
++      li.append(h('span', e.reason), h('span', `${e.delta > 0 ? '+' : ''}${e.delta} XP`, e.delta > 0 ? 'gain' : 'loss'));
++      xp.append(li);
++    }
++
++    const status = h('p', message, 'status');
++    status.setAttribute('role', 'status');
++    const close = h('button', 'Close');
++    const form = document.createElement('form');
++    form.method = 'dialog';
++    form.append(close);
++    const level = s.needed === null ? `Level ${s.level} (top level)` : `Level ${s.level}: ${s.into}/${s.needed} XP to next`;
++    bag.replaceChildren(
++      h('h2', 'Bag'),
++      h('h3', `Items (${slotsUsed(state.inventory, config.items)}/${config.inventory.slots} slots)`),
++      items,
++      status,
++      h('h3', `${config.currency.name}: ${s.coins}`),
++      cash,
++      h('h3', 'Why did my XP change?'),
++      h('p', s.debt > 0 ? `${level}. XP debt ${s.debt}: new XP pays it off first. Level never drops below 1.` : level),
++      xp,
++      h('p', 'Meters are game attributes, not health advice. Saved on this device only; not server-verified, so it will not count for rankings.', 'note'),
++      form,
++    );
++  };
++
++  return {
++    openShop(id: string) {
++      shopId = id;
++      onOpen();
++      drawShop();
++      shop.showModal();
++    },
++    openBag() {
++      onOpen();
++      drawBag();
++      bag.showModal();
++    },
++    isOpen: () => shop.open || bag.open,
++    /** Close dialogs, for example after a new game. */
++    closeAll() {
++      if (shop.open) shop.close();
++      if (bag.open) bag.close();
++    },
++  };
++}
+diff --git a/apps/web/src/save.ts b/apps/web/src/save.ts
+new file mode 100644
+index 0000000..ae6202c
+--- /dev/null
++++ b/apps/web/src/save.ts
+@@ -0,0 +1,50 @@
++/** Local save slot for the single-player life simulation. Separate from settings and from the account. */
++const KEY = 'genz.save.v1';
++const BAD_KEY = 'genz.save.v1.bad';
++
++export type Loaded = { kind: 'none' } | { kind: 'data'; data: unknown } | { kind: 'corrupt' };
++
++export function readSave(): Loaded {
++  let text: string | null;
++  try {
++    text = localStorage.getItem(KEY);
++  } catch {
++    return { kind: 'none' };
++  }
++  if (text === null) return { kind: 'none' };
++  try {
++    return { kind: 'data', data: JSON.parse(text) as unknown };
++  } catch {
++    return { kind: 'corrupt' };
++  }
++}
++
++/** Keep one copy of unreadable data so it is not silently destroyed by the next save. */
++export function backUpUnreadable(): void {
++  try {
++    const text = localStorage.getItem(KEY);
++    if (text !== null) localStorage.setItem(BAD_KEY, text);
++  } catch {
++    // Nothing more can be done.
++  }
++}
++
++/** Returns false when the browser refused (private mode, full storage). */
++export function writeSave(data: unknown): boolean {
++  try {
++    localStorage.setItem(KEY, JSON.stringify(data));
++    return true;
++  } catch {
++    return false;
++  }
++}
++
++export function clearSave(): void {
++  try {
++    localStorage.removeItem(KEY);
++  } catch {
++    // Ignore.
++  }
++}
++
++export const SAVE_KEY = KEY;
+diff --git a/apps/web/src/style.css b/apps/web/src/style.css
+index 274c1e9..086be48 100644
+--- a/apps/web/src/style.css
++++ b/apps/web/src/style.css
+@@ -7,8 +7,9 @@ header { position: fixed; inset: 12px 16px auto 16px; display: flex; justify-con
+ header > * { pointer-events: auto; background: var(--panel); padding: 8px 12px; border-radius: 8px; }
+ button, select { font: inherit; color: var(--text); background: var(--panel); border: 1px solid #ffffff40; border-radius: 8px; padding: 8px 12px; }
+ #help { position: fixed; left: 16px; bottom: 4px; margin: 8px 0; background: var(--panel); padding: 6px 10px; border-radius: 8px; pointer-events: none; }
+-#prompt, #message, #error { position: fixed; left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100% - 32px); background: var(--panel); padding: 10px 14px; border-radius: 8px; }
+-#prompt { top: 96px; border: 1px solid var(--accent); }
++header .actions { display: flex; gap: 8px; padding: 0; background: none; }
++#prompt, #message, #error, #doing { position: fixed; left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100% - 32px); background: var(--panel); padding: 10px 14px; border-radius: 8px; }
++#prompt, #doing { top: 96px; border: 1px solid var(--accent); }
+ #message, #error { top: 150px; }
+ #net, #players { position: fixed; left: 16px; background: var(--panel); border-radius: 8px; pointer-events: none; }
+ #net { top: 84px; padding: 4px 10px; }
+@@ -27,3 +28,47 @@ dialog { color: var(--text); background: #151a22; border: 1px solid #ffffff30; b
+ dialog::backdrop { background: #0008; }
+ dialog label { display: block; margin: 10px 0; }
+ #bindings { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 12px; }
++
++#life { position: fixed; right: 16px; top: 72px; width: 212px; padding: 8px 10px; background: var(--panel); border-radius: 8px; pointer-events: none; font-size: 13px; }
++#life .level, #life .meter { display: grid; grid-template-columns: 64px 1fr 44px; align-items: center; gap: 6px; }
++#life .level { grid-template-columns: 38px 1fr auto; margin-bottom: 2px; }
++#life .wallet { display: flex; justify-content: space-between; margin: 2px 0 6px; }
++#life .debt { color: #ff9b8a; font-size: 12px; }
++#life .meters { display: grid; gap: 3px; }
++#life .n { text-align: right; font-variant-numeric: tabular-nums; }
++.bar { height: 8px; border-radius: 4px; background: #ffffff25; overflow: hidden; }
++.bar > i { display: block; height: 100%; width: 0; background: #6fcf6f; }
++#life .level .bar > i { background: var(--accent); }
++#life .meter.low .bar > i { background: #ff6b5a; }
++#life .meter.low { color: #ffb4a8; font-weight: 600; }
++#doing { display: grid; gap: 6px; min-width: 240px; text-align: center; }
++#doing .bar > i { background: var(--accent); }
++#feed { position: fixed; left: 16px; bottom: 52px; margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; pointer-events: none; max-width: min(360px, 60vw); }
++#feed li { background: var(--panel); padding: 4px 10px; border-radius: 8px; border-left: 4px solid #ffffff60; }
++#feed li.gain { border-left-color: #6fcf6f; }
++#feed li.loss { border-left-color: #ff9b8a; }
++#feed li.warn { border-left-color: #ffd21a; }
++#savestate { position: fixed; right: 16px; bottom: 4px; margin: 8px 0; max-width: 50vw; pointer-events: none; }
++#savestate:empty { display: none; }
++#savestate { background: var(--panel); padding: 4px 10px; border-radius: 8px; }
++dialog .rows { list-style: none; margin: 6px 0; padding: 0; display: grid; gap: 4px; }
++dialog .rows li { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
++dialog small, dialog .note { opacity: 0.7; }
++dialog .note { font-size: 12px; }
++dialog h2, dialog h3 { margin: 8px 0 4px; }
++dialog h3 { font-size: 14px; }
++dialog .gain { color: #8fe08f; }
++dialog .loss { color: #ff9b8a; }
++dialog button:disabled { opacity: 0.45; }
++#bag, #shop { max-height: 86vh; overflow: auto; }
++@media (max-width: 520px) {
++  #life { width: 184px; top: 64px; right: 8px; padding: 6px 8px; font-size: 12px; }
++  #life .level { grid-template-columns: 32px 1fr auto; }
++  #life .meter { grid-template-columns: 68px 1fr 30px; }
++}
++@media (pointer: coarse) {
++  #prompt, #doing { top: auto; bottom: 168px; }
++  #message { top: auto; bottom: 220px; }
++  #feed { bottom: 176px; left: 8px; max-width: 46vw; }
++  #savestate { bottom: 190px; }
++}
+diff --git a/docs/architecture/0007-single-player-life-sim.md b/docs/architecture/0007-single-player-life-sim.md
+new file mode 100644
+index 0000000..72d1f32
+--- /dev/null
++++ b/docs/architecture/0007-single-player-life-sim.md
+@@ -0,0 +1,41 @@
++# ADR 0007: Single-player life simulation (needs, XP, cash ledger, inventory, activities, save/load)
++
++Status: accepted for the vertical slice. Date: 2026-12-13. All balance numbers are **dev placeholders**.
++
++## Decision
++- **Rules are pure and live in `packages/game-core`** (`needs`, `xp`, `ledger`, `inventory`, `life`, `save`). No DOM, clock or
++  randomness: time is simulation seconds passed in. State is immutable; every action returns a new state plus player-readable events.
++  A server can run the same code later and become the authority without a rewrite.
++- **Content is data.** `apps/web/content/life.dev.json` (needs rates, XP levels, items, shop stock, activities) is validated by
++  `parseLifeConfig` in `packages/shared`. World interactables gain an optional `action` (`activity` or `shop` id); every id must resolve.
++- **Needs:** hygiene, hunger, happiness, energy, health, 0 to 100. Four decay per minute at configured rates. Health drops while hunger,
++  energy or hygiene is 0 and recovers while all four others are at or above `recoverAbove`. Game meters only, not health advice.
++- **XP:** `xp` and `xpDebt` are stored separately; at most one is above zero. Losses drain XP first, then grow debt up to `maxDebt`
++  (default 100, so recovery is always possible); gains pay debt first. Level comes from `xp` only and is never below 1.
++  Sources: activities, item use, and a once-a-minute wellbeing rule (+1 when all needs >= 50, -1 for the worst need when any is <= 10,
++  each capped at 30 per hour). Every change is logged with a reason and shown in the Bag ("Why did my XP change?").
++- **Anti-farming:** repeating the same source inside 10 minutes pays 100%, 75%, 50%, 25%, then 0% (rounded); plus per-activity cooldowns,
++  needs costs and minimum needs for work, and the hourly wellbeing cap.
++- **Cash ledger:** append-only, whole coins, balance derived from entries, never negative. Every entry has an idempotency key
++  (`act:<id>:<n>`, `buy:<n>` or a caller `requestId`); replaying a key is rejected. Prices and pay come from config only.
++  Only the newest 200 entries are kept; older ones fold into an opening balance (their keys can no longer be checked for duplicates,
++  which matters only to a future server and its database). Coins are virtual: no Naira, no cash-out.
++- **Inventory:** slots (default 8), stack limits per item, all-or-nothing add/remove. Buying changes ledger and bag together or not at all.
++- **Activities** are timed (2-20 s), apply needs, pay and XP together on completion, and are cancelled with no reward if the player moves
++  or leaves the spot. The client checks position; the rules layer does not know about space (a server must check it too).
++- **Save/load:** `genz.save.v1` in localStorage, separate from settings and the account. `parseLifeSave` is strict (ranges, ledger chain,
++  sequence numbers, key uniqueness, inventory capacity); anything damaged returns null, the bytes are kept under `genz.save.v1.bad`,
++  and a new game starts with a visible notice. Unknown items/activities are dropped so content can change. Saved on every cash/XP/item
++  change, every 15 s, and on tab hide/leave. Needs do not decay while the game is closed. The unfinished activity and the player position
++  are not saved (solo restarts at the spawn; online, the server restores position as before, ADR 0006).
++- **Two tabs:** the older tab stops saving when another tab writes the slot (a 2 s startup grace avoids a reload locking itself).
++- **Runs in both solo and online mode.** In online mode the life state is still local and **not server-verified**; the Bag says so.
++  Multiplayer (M2/M3) is unchanged.
++
++## Not done / known gaps
++- A local save can be edited by the player. It is for play, not rankings. Server-side authority, API and database persistence are M4 proper.
++- No money or XP leaderboard, no inbox, jobs beyond one placeholder job, vehicles, illegal activities, police, or audio.
++- Balance is untuned and unplayed by real players. Item names and prices are placeholders, not real-world prices.
++- Health at 0 has no consequence beyond the XP neglect rule (no hospital/faint yet).
++- Position is not in the local save. Interactable markers are floating cubes; no interior art.
++- Verified in headless Chromium only (desktop and a phone-sized viewport); no real phone, Safari or Firefox.
+diff --git a/docs/roadmap.md b/docs/roadmap.md
+index eda4648..2dd42c8 100644
+--- a/docs/roadmap.md
++++ b/docs/roadmap.md
+@@ -6,7 +6,8 @@
+ | M1 | Dependencies, lockfile, lint, CI, git. In progress: needs lockfile and first CI run | package access | Clean install and `check` pass in CI; Three.js decision recorded |
+ | M2 | Multiplayer spike: 2 clients, authoritative movement. Built on branch m2-multiplayer; not yet merged or CI-verified | M1 | Two browsers see each other; server rejects bad input; reconnect tested |
+ | M3 | Auth, profile, persistence (completes Phase 1). Built on branch m3-accounts with guest accounts + SQLite; not merged; lint/CI not run; real auth provider and Postgres still open | M2, auth + DB choice | Only authenticated players join; profile survives restart; migrations tested |
+-| M4 | Needs, XP, virtual ledger, inventory | M3, balance rules | Server-side rule, idempotency and abuse tests pass |
++| M4a | Single-player life-sim slice: needs, XP + debt, coin ledger, bag, shop, timed activities, local save (ADR 0007). Built; local only | M0 | Pure rules tested; save round-trips; headless browser run passes |
++| M4 | Server-side needs, XP, virtual ledger, inventory (reuse M4a rules) | M3, M4a, balance rules | Server-side rule, idempotency and abuse tests pass |
+ | M5 | Vehicles, jobs, inbox, leaderboards (completes Phase 2) | M4, wealth metric | Persistence, block/report and anti-cheat tests pass |
+ | M6 | World, interiors, music, social systems (Phase 3) | campus references, music + rights | Mobile performance targets met |
+ | M7 | Marketplace and payments (Phase 4) | M3, legal review, provider choice, policies | Sandbox booking passes, including bad/duplicate webhooks and last-bed race |
+diff --git a/packages/game-core/src/inventory.ts b/packages/game-core/src/inventory.ts
+new file mode 100644
+index 0000000..1c4f365
+--- /dev/null
++++ b/packages/game-core/src/inventory.ts
+@@ -0,0 +1,33 @@
++/** Inventory: item id -> quantity. Capacity is a number of slots; one slot holds up to `stackMax` of one item. */
++import type { ItemDef } from '../../shared/src/life-config.ts';
++
++export type Inventory = Readonly<Record<string, number>>;
++
++export const emptyInventory = (): Inventory => ({});
++
++export const countOf = (inv: Inventory, itemId: string): number => (Object.hasOwn(inv, itemId) ? inv[itemId]! : 0);
++
++export function slotsUsed(inv: Inventory, items: readonly ItemDef[]): number {
++  let used = 0;
++  for (const item of items) used += Math.ceil(countOf(inv, item.id) / item.stackMax);
++  return used;
++}
++
++/** New inventory with `qty` added, or null when the item is unknown, qty is not a positive whole number, or there is no room. */
++export function addItem(inv: Inventory, items: readonly ItemDef[], slots: number, itemId: string, qty: number): Inventory | null {
++  if (!Number.isInteger(qty) || qty < 1 || qty > 99) return null;
++  if (!items.some((i) => i.id === itemId)) return null;
++  const next = { ...inv, [itemId]: countOf(inv, itemId) + qty };
++  return slotsUsed(next, items) <= slots ? next : null;
++}
++
++/** New inventory with `qty` removed, or null when there are not enough. Empty stacks disappear. */
++export function removeItem(inv: Inventory, itemId: string, qty: number): Inventory | null {
++  if (!Number.isInteger(qty) || qty < 1) return null;
++  const have = countOf(inv, itemId);
++  if (have < qty) return null;
++  const next = { ...inv };
++  if (have === qty) delete next[itemId];
++  else next[itemId] = have - qty;
++  return next;
++}
+diff --git a/packages/game-core/src/ledger.ts b/packages/game-core/src/ledger.ts
+new file mode 100644
+index 0000000..960034a
+--- /dev/null
++++ b/packages/game-core/src/ledger.ts
+@@ -0,0 +1,90 @@
++/**
++ * Append-only virtual-cash ledger. Balance is always derived from entries, never stored on its own.
++ * Whole numbers only. Every change carries an idempotency key: replaying a key is a no-op, never a second credit.
++ * Virtual coins are not Naira and have no cash-out; see the master prompt, section 7.
++ */
++export interface LedgerEntry {
++  readonly seq: number;
++  /** Simulation seconds when the entry was made. */
++  readonly t: number;
++  readonly amount: number;
++  readonly reason: string;
++  readonly key: string;
++  /** Balance after this entry. */
++  readonly balance: number;
++}
++
++export interface Ledger {
++  /** Balance before the first retained entry. Older entries are folded into this when the ledger is trimmed. */
++  readonly opening: number;
++  readonly nextSeq: number;
++  readonly entries: readonly LedgerEntry[];
++}
++
++export const MAX_AMOUNT = 1_000_000_000;
++export const MAX_BALANCE = 1_000_000_000_000;
++const MAX_TEXT = 80;
++
++export type LedgerFailure = 'invalid' | 'duplicate' | 'insufficient' | 'limit';
++export type LedgerResult =
++  | { ok: true; ledger: Ledger; entry: LedgerEntry }
++  | { ok: false; code: LedgerFailure };
++
++export const emptyLedger = (): Ledger => ({ opening: 0, nextSeq: 1, entries: [] });
++
++export function balanceOf(ledger: Ledger): number {
++  const last = ledger.entries[ledger.entries.length - 1];
++  return last ? last.balance : ledger.opening;
++}
++
++const validText = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= MAX_TEXT;
++
++/**
++ * Add one entry. Fails (and changes nothing) when the key was already used, when a debit would overdraw,
++ * or when the input is not a plain non-zero whole number within limits.
++ * `maxEntries` trims the oldest entries into `opening`; keys of trimmed entries can no longer be detected as duplicates.
++ */
++export function appendEntry(
++  ledger: Ledger,
++  input: { amount: number; reason: string; key: string; t: number },
++  maxEntries: number,
++): LedgerResult {
++  const { amount, reason, key, t } = input;
++  if (!Number.isSafeInteger(amount) || amount === 0 || Math.abs(amount) > MAX_AMOUNT) return { ok: false, code: 'invalid' };
++  if (!validText(reason) || !validText(key) || !Number.isFinite(t) || t < 0) return { ok: false, code: 'invalid' };
++  if (ledger.entries.some((e) => e.key === key)) return { ok: false, code: 'duplicate' };
++  const balance = balanceOf(ledger) + amount;
++  if (balance < 0) return { ok: false, code: 'insufficient' };
++  if (balance > MAX_BALANCE) return { ok: false, code: 'limit' };
++
++  const entry: LedgerEntry = { seq: ledger.nextSeq, t, amount, reason, key, balance };
++  let entries = [...ledger.entries, entry];
++  let opening = ledger.opening;
++  if (entries.length > maxEntries) {
++    const drop = entries.length - maxEntries;
++    opening = entries[drop - 1]!.balance;
++    entries = entries.slice(drop);
++  }
++  return { ok: true, ledger: { opening, nextSeq: ledger.nextSeq + 1, entries }, entry };
++}
++
++/** True when sequence numbers, running balances and keys are all consistent. Used to reject damaged saves. */
++export function verifyLedger(ledger: Ledger): boolean {
++  if (!Number.isSafeInteger(ledger.opening) || ledger.opening < 0 || ledger.opening > MAX_BALANCE) return false;
++  if (!Number.isSafeInteger(ledger.nextSeq) || ledger.nextSeq < 1 + ledger.entries.length) return false;
++  const keys = new Set<string>();
++  let balance = ledger.opening;
++  let seq = ledger.nextSeq - ledger.entries.length;
++  let lastT = 0;
++  for (const e of ledger.entries) {
++    if (e.seq !== seq++) return false;
++    if (!Number.isSafeInteger(e.amount) || e.amount === 0 || Math.abs(e.amount) > MAX_AMOUNT) return false;
++    if (!validText(e.reason) || !validText(e.key) || keys.has(e.key)) return false;
++    if (!Number.isFinite(e.t) || e.t < lastT) return false;
++    lastT = e.t;
++    keys.add(e.key);
++    balance += e.amount;
++    if (balance < 0 || balance > MAX_BALANCE || e.balance !== balance) return false;
++  }
++  return true;
++}
+diff --git a/packages/game-core/src/life.ts b/packages/game-core/src/life.ts
+new file mode 100644
+index 0000000..62d2c8f
+--- /dev/null
++++ b/packages/game-core/src/life.ts
+@@ -0,0 +1,251 @@
++/**
++ * Single-player life simulation: needs, XP, cash ledger, inventory, shops and timed activities.
++ * Pure and deterministic: no DOM, no clock, no randomness. Time is simulation seconds passed in by the caller.
++ * Every function takes a state and returns a new one, so a server can run the same rules later and stay authoritative.
++ * Callers must check WHERE the player is before calling `startActivity` or `buyItem`; this layer knows nothing of space.
++ */
++import { NEEDS, type ActivityDef, type LifeConfig, type Need } from '../../shared/src/life-config.ts';
++import { appendEntry, balanceOf, emptyLedger, type Ledger } from './ledger.ts';
++import { addItem, countOf, emptyInventory, removeItem, type Inventory } from './inventory.ts';
++import { applyNeeds, decayNeeds, firstUnmet, lowestNeed, needLabel, type Needs } from './needs.ts';
++import { awardAction, levelOf, levelProgress, newXp, wellbeingChange, type XpState } from './xp.ts';
++
++export interface Doing {
++  readonly activity: string;
++  /** Simulation second at which the activity completes. */
++  readonly endsAt: number;
++}
++
++export interface LifeState {
++  /** Whole simulation seconds played. Only advances while the game is running. */
++  readonly t: number;
++  /** Fraction of a second not yet simulated. */
++  readonly acc: number;
++  readonly needs: Needs;
++  readonly xp: XpState;
++  readonly ledger: Ledger;
++  readonly inventory: Inventory;
++  /** Activity id -> simulation second when it can be done again. */
++  readonly cooldowns: Readonly<Record<string, number>>;
++  /** Counters that make ledger keys unique: "act:<id>" completions and "buy" purchases. */
++  readonly counters: Readonly<Record<string, number>>;
++  readonly doing: Doing | null;
++}
++
++export type LifeEvent =
++  | { kind: 'xp'; delta: number; reason: string }
++  | { kind: 'cash'; delta: number; reason: string }
++  | { kind: 'item'; delta: number; name: string }
++  | { kind: 'info'; text: string }
++  | { kind: 'warn'; text: string };
++
++export type ActionFailure =
++  | 'busy' | 'unknown' | 'cooldown' | 'needs_low' | 'no_room' | 'insufficient'
++  | 'not_usable' | 'no_effect' | 'missing' | 'invalid' | 'duplicate' | 'limit';
++
++export type ActionResult =
++  | { ok: true; state: LifeState; events: LifeEvent[] }
++  | { ok: false; code: ActionFailure; message: string };
++
++/** Longest stretch one `advance` call will simulate. Larger gaps (a sleeping tab) are cut, not caught up. */
++export const MAX_ADVANCE_SEC = 120;
++
++const fail = (code: ActionFailure, message: string): ActionResult => ({ ok: false, code, message });
++const activityOf = (config: LifeConfig, id: string) => config.activities.find((a) => a.id === id);
++const counter = (s: LifeState, key: string) => (Object.hasOwn(s.counters, key) ? s.counters[key]! : 0);
++
++/** Fresh character. The starting coins are a ledger entry like any other, so the balance is always explainable. */
++export function newLife(config: LifeConfig): LifeState {
++  let ledger = emptyLedger();
++  if (config.startingCoins > 0) {
++    const grant = appendEntry(ledger, { amount: config.startingCoins, reason: 'Starting coins (dev)', key: 'start', t: 0 }, config.ledger.maxEntries);
++    if (grant.ok) ledger = grant.ledger;
++  }
++  return { t: 0, acc: 0, needs: { ...config.needs.start }, xp: newXp(), ledger, inventory: emptyInventory(), cooldowns: {}, counters: {}, doing: null };
++}
++
++export interface LifeSummary {
++  level: number;
++  /** XP inside the current level, and XP needed to finish it (null at the top level). */
++  into: number;
++  needed: number | null;
++  xp: number;
++  debt: number;
++  coins: number;
++}
++export function summarize(s: LifeState, config: LifeConfig): LifeSummary {
++  const p = levelProgress(s.xp.xp, config.xp.levels);
++  return { level: p.level, into: p.into, needed: p.needed, xp: s.xp.xp, debt: s.xp.debt, coins: balanceOf(s.ledger) };
++}
++
++/** Turn an XP change into player-facing events, including level changes. */
++function xpEvents(before: XpState, after: XpState, applied: number, config: LifeConfig, events: LifeEvent[]): void {
++  if (applied === 0) return;
++  events.push({ kind: 'xp', delta: applied, reason: after.log[after.log.length - 1]!.reason });
++  const was = levelOf(before.xp, config.xp.levels);
++  const now = levelOf(after.xp, config.xp.levels);
++  if (now > was) events.push({ kind: 'info', text: `Level up! You are now level ${now}.` });
++  else if (now < was) events.push({ kind: 'warn', text: `Level dropped to ${now}. Look after your needs to climb back.` });
++}
++
++function completeActivity(s: LifeState, def: ActivityDef, config: LifeConfig, events: LifeEvent[]): LifeState {
++  const runs = counter(s, `act:${def.id}`) + 1;
++  let ledger = s.ledger;
++  if (def.pay > 0) {
++    const paid = appendEntry(ledger, { amount: def.pay, reason: def.reason, key: `act:${def.id}:${runs}`, t: s.t }, config.ledger.maxEntries);
++    if (!paid.ok) {
++      // Nothing is applied when the payment cannot be recorded: all or nothing.
++      events.push({ kind: 'warn', text: `${def.label} could not be finished (${paid.code}).` });
++      return { ...s, doing: null };
++    }
++    ledger = paid.ledger;
++  }
++  events.push({ kind: 'info', text: `${def.reason}.` });
++  if (def.pay > 0) events.push({ kind: 'cash', delta: def.pay, reason: def.reason });
++  const award = awardAction(s.xp, `act:${def.id}`, def.xp, def.reason, s.t, config);
++  xpEvents(s.xp, award.state, award.applied, config, events);
++  return {
++    ...s,
++    needs: applyNeeds(s.needs, def.needs),
++    xp: award.state,
++    ledger,
++    cooldowns: { ...s.cooldowns, [def.id]: s.t + def.cooldownSec },
++    counters: { ...s.counters, [`act:${def.id}`]: runs },
++    doing: null,
++  };
++}
++
++/** Simulate exactly one second. */
++function step(prev: LifeState, config: LifeConfig, events: LifeEvent[]): LifeState {
++  let s: LifeState = { ...prev, t: prev.t + 1 };
++  const before = s.needs;
++  s = { ...s, needs: decayNeeds(before, config, 1) };
++
++  const { criticalAtOrBelow, goodAtOrAbove, intervalSec } = config.xp.wellbeing;
++  for (const n of NEEDS) {
++    if (before[n] > criticalAtOrBelow && s.needs[n] <= criticalAtOrBelow) {
++      events.push({ kind: 'warn', text: `${needLabel(n)} is critically low.` });
++    }
++  }
++
++  if (s.t % intervalSec === 0) {
++    if (NEEDS.every((n) => s.needs[n] >= goodAtOrAbove)) {
++      const r = wellbeingChange(s.xp, 'gain', 'All needs well looked after', s.t, config);
++      xpEvents(s.xp, r.state, r.applied, config, events);
++      s = { ...s, xp: r.state };
++    } else if (NEEDS.some((n) => s.needs[n] <= criticalAtOrBelow)) {
++      const worst = lowestNeed(s.needs);
++      const r = wellbeingChange(s.xp, 'loss', `Neglected ${worst}`, s.t, config);
++      xpEvents(s.xp, r.state, r.applied, config, events);
++      s = { ...s, xp: r.state };
++    }
++  }
++
++  if (s.doing && s.t >= s.doing.endsAt) {
++    const def = activityOf(config, s.doing.activity);
++    s = def ? completeActivity(s, def, config, events) : { ...s, doing: null };
++  }
++  return s;
++}
++
++/** Move simulation time forward by `seconds` (any real number; capped at MAX_ADVANCE_SEC). */
++export function advance(state: LifeState, seconds: number, config: LifeConfig): { state: LifeState; events: LifeEvent[] } {
++  const events: LifeEvent[] = [];
++  if (!Number.isFinite(seconds) || seconds <= 0) return { state, events };
++  let s: LifeState = { ...state, acc: state.acc + Math.min(seconds, MAX_ADVANCE_SEC) };
++  while (s.acc >= 1) {
++    s = { ...s, acc: s.acc - 1 };
++    s = step(s, config, events);
++  }
++  return { state: s, events };
++}
++
++export function startActivity(state: LifeState, config: LifeConfig, activityId: string): ActionResult {
++  const def = activityOf(config, activityId);
++  if (!def) return fail('unknown', 'Unknown activity.');
++  if (state.doing) return fail('busy', 'Finish or cancel what you are doing first.');
++  const ready = Object.hasOwn(state.cooldowns, def.id) ? state.cooldowns[def.id]! : 0;
++  if (ready > state.t) return fail('cooldown', `${def.label}: wait ${Math.ceil(ready - state.t)} s.`);
++  const low = firstUnmet(state.needs, def.minNeeds);
++  if (low) return fail('needs_low', `${def.label}: ${needLabel(low)} is too low (needs ${def.minNeeds[low]}).`);
++  return {
++    ok: true,
++    state: { ...state, doing: { activity: def.id, endsAt: state.t + def.durationSec } },
++    events: [{ kind: 'info', text: `${def.label}… (${def.durationSec} s, move to cancel)` }],
++  };
++}
++
++/** Stop the current activity. Nothing is applied and no cooldown starts. */
++export function cancelActivity(state: LifeState): ActionResult {
++  if (!state.doing) return fail('invalid', 'Nothing to cancel.');
++  return { ok: true, state: { ...state, doing: null }, events: [{ kind: 'info', text: 'Cancelled.' }] };
++}
++
++const REQUEST_ID = /^[A-Za-z0-9_-]{1,40}$/;
++
++/**
++ * Buy from a shop. The price comes from config only. The debit and the items change together or not at all.
++ * `requestId` makes the call idempotent: replaying the same id never charges twice.
++ */
++export function buyItem(
++  state: LifeState, config: LifeConfig, shopId: string, itemId: string, qty: number, requestId?: string,
++): ActionResult {
++  if (state.doing) return fail('busy', 'Finish or cancel what you are doing first.');
++  const shop = config.shops.find((s) => s.id === shopId);
++  const stock = shop?.stock.find((s) => s.item === itemId);
++  const item = config.items.find((i) => i.id === itemId);
++  if (!shop || !stock || !item) return fail('unknown', 'That is not sold here.');
++  if (!Number.isInteger(qty) || qty < 1 || qty > 99) return fail('invalid', 'Quantity must be 1 to 99.');
++  if (requestId !== undefined && !REQUEST_ID.test(requestId)) return fail('invalid', 'Bad request id.');
++
++  const inventory = addItem(state.inventory, config.items, config.inventory.slots, itemId, qty);
++  if (!inventory) return fail('no_room', 'Your bag is full.');
++  const key = requestId === undefined ? `buy:${counter(state, 'buy') + 1}` : `buy:${requestId}`;
++  const paid = appendEntry(
++    state.ledger,
++    { amount: -(stock.price * qty), reason: `Bought ${qty} ${item.name}`, key, t: state.t },
++    config.ledger.maxEntries,
++  );
++  if (!paid.ok) {
++    if (paid.code === 'insufficient') return fail('insufficient', `Not enough ${config.currency.name}.`);
++    if (paid.code === 'duplicate') return fail('duplicate', 'That purchase was already processed.');
++    return fail(paid.code, 'That purchase could not be recorded.');
++  }
++  return {
++    ok: true,
++    state: { ...state, ledger: paid.ledger, inventory, counters: { ...state.counters, buy: counter(state, 'buy') + 1 } },
++    events: [
++      { kind: 'cash', delta: -(stock.price * qty), reason: paid.entry.reason },
++      { kind: 'item', delta: qty, name: item.name },
++    ],
++  };
++}
++
++/** Use one item from the bag. Rejected when it would do nothing, so it is not wasted. */
++export function useItem(state: LifeState, config: LifeConfig, itemId: string): ActionResult {
++  if (state.doing) return fail('busy', 'Finish or cancel what you are doing first.');
++  const item = config.items.find((i) => i.id === itemId);
++  if (!item) return fail('unknown', 'Unknown item.');
++  if (countOf(state.inventory, itemId) < 1) return fail('missing', `You have no ${item.name}.`);
++  if (!item.use) return fail('not_usable', `${item.name} cannot be used yet.`);
++  const targets = (Object.entries(item.use.needs) as [Need, number][]).filter(([, d]) => d > 0);
++  const onlyHelps = Object.values(item.use.needs).every((d) => d >= 0);
++  if (onlyHelps && targets.every(([n]) => state.needs[n] >= 100)) return fail('no_effect', 'You do not need that right now.');
++
++  const inventory = removeItem(state.inventory, itemId, 1)!;
++  const events: LifeEvent[] = [{ kind: 'item', delta: -1, name: item.name }];
++  const award = awardAction(state.xp, `item:${item.id}`, item.use.xp, `Used ${item.name}`, state.t, config);
++  xpEvents(state.xp, award.state, award.applied, config, events);
++  return { ok: true, state: { ...state, needs: applyNeeds(state.needs, item.use.needs), inventory, xp: award.state }, events };
++}
++
++/** One readable line for the activity feed. */
++export function describeEvent(e: LifeEvent, currency = 'coins'): string {
++  const sign = (n: number) => (n > 0 ? `+${n}` : `${n}`);
++  switch (e.kind) {
++    case 'xp': return `${sign(e.delta)} XP · ${e.reason}`;
++    case 'cash': return `${sign(e.delta)} ${currency.toLowerCase()} · ${e.reason}`;
++    case 'item': return `${e.delta > 0 ? 'Got' : 'Used'} ${Math.abs(e.delta)} ${e.name}`;
++    default: return e.text;
++  }
++}
+diff --git a/packages/game-core/src/needs.ts b/packages/game-core/src/needs.ts
+new file mode 100644
+index 0000000..0642d24
+--- /dev/null
++++ b/packages/game-core/src/needs.ts
+@@ -0,0 +1,48 @@
++/** Character needs: five meters from 0 to 100. Game attributes only, not health or medical advice. */
++import { DECAYING_NEEDS, NEEDS, type LifeConfig, type Need, type NeedDelta, type NeedLevels } from '../../shared/src/life-config.ts';
++
++export type Needs = Readonly<NeedLevels>;
++
++const clamp = (v: number) => Math.min(100, Math.max(0, v));
++
++/** Needs that, at zero, start to hurt health. Happiness at zero does not (it costs XP through the wellbeing rule). */
++const HEALTH_RISK: readonly Need[] = ['hygiene', 'hunger', 'energy'];
++
++export function applyNeeds(needs: Needs, delta: NeedDelta): Needs {
++  const next = { ...needs };
++  for (const n of NEEDS) {
++    const d = delta[n];
++    if (d !== undefined && Number.isFinite(d)) next[n] = clamp(next[n] + d);
++  }
++  return next;
++}
++
++/** One step of passive change. Rates are per minute in config. */
++export function decayNeeds(needs: Needs, config: LifeConfig, seconds: number): Needs {
++  const next = { ...needs };
++  for (const n of DECAYING_NEEDS) next[n] = clamp(next[n] - (config.needs.decayPerMinute[n] * seconds) / 60);
++  const { lossPerMinute, recoverPerMinute, recoverAbove } = config.needs.health;
++  if (HEALTH_RISK.some((n) => next[n] <= 0)) {
++    next.health = clamp(next.health - (lossPerMinute * seconds) / 60);
++  } else if (DECAYING_NEEDS.every((n) => next[n] >= recoverAbove)) {
++    next.health = clamp(next.health + (recoverPerMinute * seconds) / 60);
++  }
++  return next;
++}
++
++/** First need that is below the required minimum, or null when all minimums are met. */
++export function firstUnmet(needs: Needs, minimums: NeedDelta): Need | null {
++  for (const n of NEEDS) {
++    const min = minimums[n];
++    if (min !== undefined && needs[n] < min) return n;
++  }
++  return null;
++}
++
++export function lowestNeed(needs: Needs): Need {
++  let worst: Need = NEEDS[0];
++  for (const n of NEEDS) if (needs[n] < needs[worst]) worst = n;
++  return worst;
++}
++
++export const needLabel = (n: Need): string => n.charAt(0).toUpperCase() + n.slice(1);
+diff --git a/packages/game-core/src/save.ts b/packages/game-core/src/save.ts
+new file mode 100644
+index 0000000..a9dc4ed
+--- /dev/null
++++ b/packages/game-core/src/save.ts
+@@ -0,0 +1,129 @@
++/**
++ * Save format for the life simulation, version 1.
++ * A local save is NOT trusted by a server: this only protects the player from corrupt data.
++ * Parsing is strict. Anything that does not add up returns null, and the caller starts a new game.
++ * Items and activities that no longer exist in config are dropped, so content can change between versions.
++ */
++import type { LifeConfig } from '../../shared/src/life-config.ts';
++import { NEEDS, type NeedLevels } from '../../shared/src/life-config.ts';
++import type { LifeState } from './life.ts';
++import { verifyLedger, type Ledger, type LedgerEntry } from './ledger.ts';
++import { slotsUsed } from './inventory.ts';
++import { LOG_LIMIT, type XpLogEntry, type XpState } from './xp.ts';
++
++export const SAVE_VERSION = 1;
++
++type Obj = Record<string, unknown>;
++const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
++const isInt = (v: unknown, min: number, max: number): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= min && v <= max;
++const isNum = (v: unknown, min: number, max: number): v is number => typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max;
++const isText = (v: unknown, max: number): v is string => typeof v === 'string' && v.length > 0 && v.length <= max;
++
++const COUNTER_KEY = /^(buy|act:[a-z][a-z0-9-]{0,31})$/;
++const HISTORY_KEY = /^(act|item):[a-z][a-z0-9-]{0,31}$/;
++
++/** Plain, JSON-safe data. The activity in progress is not saved: it simply did not happen. */
++export function serializeLife(s: LifeState): unknown {
++  return {
++    v: SAVE_VERSION,
++    t: s.t,
++    needs: s.needs,
++    xp: s.xp,
++    ledger: s.ledger,
++    inventory: s.inventory,
++    cooldowns: s.cooldowns,
++    counters: s.counters,
++  };
++}
++
++function parseXp(raw: unknown, t: number, config: LifeConfig): XpState | null {
++  if (!isObj(raw)) return null;
++  const { xp, debt, nextSeq } = raw;
++  if (!isInt(xp, 0, 1_000_000_000) || !isInt(debt, 0, config.xp.maxDebt) || !isInt(nextSeq, 1, 1_000_000_000)) return null;
++  if (xp > 0 && debt > 0) return null;
++  if (!Array.isArray(raw.log) || raw.log.length > LOG_LIMIT || nextSeq < 1 + raw.log.length) return null;
++
++  const log: XpLogEntry[] = [];
++  let seq = nextSeq - raw.log.length;
++  for (const e of raw.log as unknown[]) {
++    if (!isObj(e) || e.seq !== seq++) return null;
++    if (!isNum(e.t, 0, t) || !isInt(e.delta, -1_000_000, 1_000_000) || e.delta === 0 || !isText(e.reason, 120)) return null;
++    if (!isInt(e.xp, 0, 1_000_000_000) || !isInt(e.debt, 0, config.xp.maxDebt)) return null;
++    log.push({ seq: e.seq, t: e.t, delta: e.delta, reason: e.reason, xp: e.xp, debt: e.debt });
++  }
++
++  if (!isObj(raw.history)) return null;
++  const history: Record<string, number[]> = {};
++  const keys = Object.keys(raw.history);
++  if (keys.length > 100) return null;
++  for (const key of keys) {
++    const times = raw.history[key];
++    if (!HISTORY_KEY.test(key) || !Array.isArray(times) || times.length > 200) return null;
++    if (!times.every((x) => isNum(x, 0, t))) return null;
++    history[key] = times as number[];
++  }
++
++  const w = raw.window;
++  if (!isObj(w) || !isInt(w.index, 0, 1_000_000) || !isInt(w.gained, 0, 100_000) || !isInt(w.lost, 0, 100_000)) return null;
++  return { xp, debt, nextSeq, log, history, window: { index: w.index, gained: w.gained, lost: w.lost } };
++}
++
++function parseLedger(raw: unknown, t: number, config: LifeConfig): Ledger | null {
++  if (!isObj(raw) || !Array.isArray(raw.entries) || raw.entries.length > config.ledger.maxEntries) return null;
++  const entries: LedgerEntry[] = [];
++  for (const e of raw.entries as unknown[]) {
++    if (!isObj(e)) return null;
++    if (typeof e.seq !== 'number' || typeof e.t !== 'number' || typeof e.amount !== 'number' || typeof e.balance !== 'number') return null;
++    if (typeof e.reason !== 'string' || typeof e.key !== 'string' || e.t > t) return null;
++    entries.push({ seq: e.seq, t: e.t, amount: e.amount, reason: e.reason, key: e.key, balance: e.balance });
++  }
++  if (typeof raw.opening !== 'number' || typeof raw.nextSeq !== 'number') return null;
++  const ledger: Ledger = { opening: raw.opening, nextSeq: raw.nextSeq, entries };
++  return verifyLedger(ledger) ? ledger : null;
++}
++
++/** Rebuild a state from saved data, or null when the data is damaged or from a newer version. */
++export function parseLifeSave(raw: unknown, config: LifeConfig): LifeState | null {
++  if (!isObj(raw) || raw.v !== SAVE_VERSION) return null;
++  if (!isInt(raw.t, 0, 1_000_000_000)) return null;
++  const t = raw.t;
++
++  if (!isObj(raw.needs)) return null;
++  const needs = {} as NeedLevels;
++  for (const n of NEEDS) {
++    const v = raw.needs[n];
++    if (!isNum(v, 0, 100)) return null;
++    needs[n] = v;
++  }
++
++  const xp = parseXp(raw.xp, t, config);
++  const ledger = parseLedger(raw.ledger, t, config);
++  if (!xp || !ledger) return null;
++
++  if (!isObj(raw.inventory)) return null;
++  const inventory: Record<string, number> = {};
++  for (const item of config.items) {
++    if (!Object.hasOwn(raw.inventory, item.id)) continue;
++    const qty = raw.inventory[item.id];
++    if (!isInt(qty, 1, 9999)) return null;
++    inventory[item.id] = qty;
++  }
++  if (slotsUsed(inventory, config.items) > config.inventory.slots) return null;
++
++  if (!isObj(raw.cooldowns) || !isObj(raw.counters)) return null;
++  const cooldowns: Record<string, number> = {};
++  for (const a of config.activities) {
++    if (!Object.hasOwn(raw.cooldowns, a.id)) continue;
++    const ready = raw.cooldowns[a.id];
++    if (!isNum(ready, 0, 2_000_000_000)) return null;
++    cooldowns[a.id] = Math.min(ready, t + a.cooldownSec); // A tampered save cannot lock an activity for longer than its cooldown.
++  }
++  const counters: Record<string, number> = {};
++  for (const key of Object.keys(raw.counters)) {
++    const v = raw.counters[key];
++    if (!COUNTER_KEY.test(key) || !isInt(v, 0, 1_000_000_000)) return null;
++    counters[key] = v;
++  }
++
++  return { t, acc: 0, needs, xp, ledger, inventory, cooldowns, counters, doing: null };
++}
+diff --git a/packages/game-core/src/xp.ts b/packages/game-core/src/xp.ts
+new file mode 100644
+index 0000000..fda75db
+--- /dev/null
++++ b/packages/game-core/src/xp.ts
+@@ -0,0 +1,113 @@
++/**
++ * XP with a separate debt value. Level comes from `xp` only and is never below 1.
++ * Losing XP first drains `xp`, then grows `debt` up to a cap; gains pay debt off first.
++ * At most one of the two is above zero. Every change is logged with a reason the player can read.
++ */
++import type { LifeConfig } from '../../shared/src/life-config.ts';
++
++export interface XpLogEntry {
++  readonly seq: number;
++  readonly t: number;
++  /** Net change in (xp - debt). */
++  readonly delta: number;
++  readonly reason: string;
++  readonly xp: number;
++  readonly debt: number;
++}
++
++export interface XpState {
++  readonly xp: number;
++  readonly debt: number;
++  readonly nextSeq: number;
++  /** Most recent changes, oldest first. Trimmed to LOG_LIMIT. */
++  readonly log: readonly XpLogEntry[];
++  /** Per-source action times inside the repeat window, for diminishing returns. */
++  readonly history: Readonly<Record<string, readonly number[]>>;
++  /** Hour window for the wellbeing cap. */
++  readonly window: { readonly index: number; readonly gained: number; readonly lost: number };
++}
++
++export const LOG_LIMIT = 50;
++
++export const newXp = (): XpState => ({ xp: 0, debt: 0, nextSeq: 1, log: [], history: {}, window: { index: 0, gained: 0, lost: 0 } });
++
++/** Level for an XP total. Always at least 1 and at most levels.length. */
++export function levelOf(xp: number, levels: readonly number[]): number {
++  let level = 1;
++  for (let i = 1; i < levels.length; i++) if (xp >= levels[i]!) level = i + 1;
++  return level;
++}
++
++export interface LevelProgress {
++  level: number;
++  /** XP earned inside the current level. */
++  into: number;
++  /** XP needed to finish the current level, or null at the top level. */
++  needed: number | null;
++}
++export function levelProgress(xp: number, levels: readonly number[]): LevelProgress {
++  const level = levelOf(xp, levels);
++  const start = levels[level - 1]!;
++  const next = levels[level];
++  return { level, into: xp - start, needed: next === undefined ? null : next - start };
++}
++
++/** Change XP by `delta` (positive or negative whole number). Returns the new state and the net change made. */
++export function changeXp(s: XpState, delta: number, reason: string, t: number, config: LifeConfig): { state: XpState; applied: number } {
++  if (!Number.isInteger(delta) || delta === 0) return { state: s, applied: 0 };
++  let xp = s.xp;
++  let debt = s.debt;
++  if (delta > 0) {
++    const repay = Math.min(debt, delta);
++    debt -= repay;
++    xp += delta - repay;
++  } else {
++    const loss = -delta;
++    const fromXp = Math.min(xp, loss);
++    xp -= fromXp;
++    debt = Math.min(config.xp.maxDebt, debt + (loss - fromXp));
++  }
++  const applied = xp - debt - (s.xp - s.debt);
++  if (applied === 0) return { state: s, applied: 0 };
++  const entry: XpLogEntry = { seq: s.nextSeq, t, delta: applied, reason, xp, debt };
++  const log = [...s.log, entry].slice(-LOG_LIMIT);
++  return { state: { ...s, xp, debt, nextSeq: s.nextSeq + 1, log }, applied };
++}
++
++/** Reward multiplier for repeating `key` inside the window: 1 the first time, then falling by `step` down to `floor`. */
++export function repeatMultiplier(s: XpState, key: string, t: number, config: LifeConfig): number {
++  const { windowSec, step, floor } = config.xp.diminish;
++  const recent = (Object.hasOwn(s.history, key) ? s.history[key]! : []).filter((at) => t - at < windowSec).length;
++  return Math.max(floor, 1 - step * recent);
++}
++
++/**
++ * Award XP for a repeatable action. The action is counted even when the reward has shrunk to zero,
++ * so spamming it inside the window cannot pay more than the first few completions.
++ */
++export function awardAction(
++  s: XpState, key: string, base: number, reason: string, t: number, config: LifeConfig,
++): { state: XpState; applied: number; multiplier: number } {
++  const multiplier = repeatMultiplier(s, key, t, config);
++  const old = Object.hasOwn(s.history, key) ? s.history[key]! : [];
++  const recent = [...old.filter((at) => t - at < config.xp.diminish.windowSec), t];
++  const counted: XpState = { ...s, history: { ...s.history, [key]: recent } };
++  const amount = Math.round(base * multiplier);
++  const text = multiplier < 1 ? `${reason} (repeated, reduced)` : reason;
++  const { state, applied } = changeXp(counted, amount, text, t, config);
++  return { state, applied, multiplier };
++}
++
++/** Wellbeing rule: +reward when all needs are good, -penalty when one is critical, each capped per hour. */
++export function wellbeingChange(
++  s: XpState, direction: 'gain' | 'loss', reason: string, t: number, config: LifeConfig,
++): { state: XpState; applied: number } {
++  const { reward, penalty, hourlyCap } = config.xp.wellbeing;
++  const index = Math.floor(t / 3600);
++  const window = s.window.index === index ? s.window : { index, gained: 0, lost: 0 };
++  const used = direction === 'gain' ? window.gained : window.lost;
++  const amount = Math.min(direction === 'gain' ? reward : penalty, Math.max(0, hourlyCap - used));
++  const next = { ...s, window: direction === 'gain' ? { ...window, gained: window.gained + amount } : { ...window, lost: window.lost + amount } };
++  if (amount === 0) return { state: next, applied: 0 };
++  return changeXp(next, direction === 'gain' ? amount : -amount, reason, t, config);
++}
+diff --git a/packages/game-core/test/helpers.ts b/packages/game-core/test/helpers.ts
+new file mode 100644
+index 0000000..9801cb4
+--- /dev/null
++++ b/packages/game-core/test/helpers.ts
+@@ -0,0 +1,21 @@
++import { parseWorld } from '../../shared/src/world.ts';
++import { parseLifeConfig, type LifeConfig } from '../../shared/src/life-config.ts';
++import worldData from '../../../apps/web/content/world.dev.json' with { type: 'json' };
++import lifeData from '../../../apps/web/content/life.dev.json' with { type: 'json' };
++import { advance, type LifeState } from '../src/life.ts';
++
++export const world = parseWorld(worldData);
++/** A fresh copy of the dev balance so a test can change numbers without touching the others. */
++export const loadConfig = (edit?: (raw: any) => void): LifeConfig => {
++  const raw = structuredClone(lifeData) as any;
++  edit?.(raw);
++  return parseLifeConfig(raw, world);
++};
++export const config = loadConfig();
++
++/** Run `seconds` of simulation in quarter-second frames (exact in binary, so no float drift). */
++export function run(state: LifeState, seconds: number, cfg: LifeConfig = config): LifeState {
++  let s = state;
++  for (let i = 0; i < seconds * 4; i++) s = advance(s, 0.25, cfg).state;
++  return s;
++}
+diff --git a/packages/game-core/test/inventory.test.ts b/packages/game-core/test/inventory.test.ts
+new file mode 100644
+index 0000000..1a9acbb
+--- /dev/null
++++ b/packages/game-core/test/inventory.test.ts
+@@ -0,0 +1,46 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { addItem, countOf, emptyInventory, removeItem, slotsUsed } from '../src/inventory.ts';
++import { config } from './helpers.ts';
++
++const { items } = config;
++const slots = 2;
++
++test('stacks share a slot up to stackMax, then take another', () => {
++  let inv = addItem(emptyInventory(), items, slots, 'bread', 10)!;
++  assert.equal(slotsUsed(inv, items), 1);
++  inv = addItem(inv, items, slots, 'bread', 1)!;
++  assert.equal(slotsUsed(inv, items), 2);
++  assert.equal(countOf(inv, 'bread'), 11);
++});
++
++test('adding without room fails whole and changes nothing', () => {
++  const inv = addItem(emptyInventory(), items, slots, 'bread', 20)!;
++  assert.equal(addItem(inv, items, slots, 'soap', 1), null);
++  assert.equal(addItem(inv, items, slots, 'bread', 1), null);
++  assert.equal(countOf(inv, 'bread'), 20);
++  assert.equal(countOf(inv, 'soap'), 0);
++});
++
++test('rejects unknown items and bad quantities', () => {
++  for (const [id, qty] of [['gold', 1], ['bread', 0], ['bread', -1], ['bread', 1.5], ['bread', NaN], ['bread', 100], ['__proto__', 1], ['constructor', 1]] as const) {
++    assert.equal(addItem(emptyInventory(), items, 8, id, qty), null, `${id} x ${qty}`);
++  }
++});
++
++test('lookups ignore object prototype names', () => {
++  assert.equal(countOf(emptyInventory(), 'toString'), 0);
++  assert.equal(countOf(emptyInventory(), '__proto__'), 0);
++});
++
++test('remove takes items out and drops empty stacks', () => {
++  const inv = addItem(emptyInventory(), items, 8, 'snack', 3)!;
++  const less = removeItem(inv, 'snack', 2)!;
++  assert.equal(countOf(less, 'snack'), 1);
++  const none = removeItem(less, 'snack', 1)!;
++  assert.deepEqual(none, {});
++  assert.equal(removeItem(none, 'snack', 1), null);
++  assert.equal(removeItem(inv, 'snack', 4), null);
++  assert.equal(removeItem(inv, 'snack', 0), null);
++  assert.equal(countOf(inv, 'snack'), 3, 'original is untouched');
++});
+diff --git a/packages/game-core/test/ledger.test.ts b/packages/game-core/test/ledger.test.ts
+new file mode 100644
+index 0000000..7915834
+--- /dev/null
++++ b/packages/game-core/test/ledger.test.ts
+@@ -0,0 +1,67 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { MAX_AMOUNT, MAX_BALANCE, appendEntry, balanceOf, emptyLedger, verifyLedger, type Ledger } from '../src/ledger.ts';
++
++const add = (l: Ledger, amount: number, key: string, max = 100) => appendEntry(l, { amount, reason: 'test', key, t: 1 }, max);
++const must = (l: Ledger, amount: number, key: string, max = 100): Ledger => {
++  const r = add(l, amount, key, max);
++  assert.ok(r.ok, `expected ok, got ${JSON.stringify(r)}`);
++  return r.ledger;
++};
++
++test('balance is derived from entries', () => {
++  let l = must(emptyLedger(), 50, 'a');
++  l = must(l, -20, 'b');
++  assert.equal(balanceOf(l), 30);
++  assert.deepEqual(l.entries.map((e) => e.balance), [50, 30]);
++  assert.ok(verifyLedger(l));
++});
++
++test('rejects bad amounts, empty keys and overdrafts without changing anything', () => {
++  const l = must(emptyLedger(), 10, 'a');
++  for (const amount of [0, 1.5, NaN, Infinity, MAX_AMOUNT + 1, -MAX_AMOUNT - 1]) {
++    assert.deepEqual(add(l, amount, 'x'), { ok: false, code: 'invalid' }, String(amount));
++  }
++  assert.deepEqual(add(l, 5, ''), { ok: false, code: 'invalid' });
++  assert.deepEqual(add(l, 5, 'x'.repeat(81)), { ok: false, code: 'invalid' });
++  assert.deepEqual(add(l, -11, 'x'), { ok: false, code: 'insufficient' });
++  assert.equal(balanceOf(l), 10);
++});
++
++test('a replayed idempotency key never credits or debits twice', () => {
++  const l = must(emptyLedger(), 40, 'pay:1');
++  assert.deepEqual(add(l, 40, 'pay:1'), { ok: false, code: 'duplicate' });
++  assert.deepEqual(add(l, 999, 'pay:1'), { ok: false, code: 'duplicate' });
++  assert.equal(balanceOf(l), 40);
++  assert.equal(l.entries.length, 1);
++});
++
++test('cannot exceed the balance limit', () => {
++  const l: Ledger = { opening: MAX_BALANCE - 5, nextSeq: 1, entries: [] };
++  assert.deepEqual(add(l, 6, 'x'), { ok: false, code: 'limit' });
++  assert.ok(add(l, 5, 'x').ok);
++});
++
++test('old entries fold into the opening balance and the ledger still verifies', () => {
++  let l = emptyLedger();
++  for (let i = 1; i <= 12; i++) l = must(l, 10, `k${i}`, 5);
++  assert.equal(l.entries.length, 5);
++  assert.equal(l.opening, 70);
++  assert.equal(balanceOf(l), 120);
++  assert.equal(l.nextSeq, 13);
++  assert.deepEqual(l.entries.map((e) => e.seq), [8, 9, 10, 11, 12]);
++  assert.ok(verifyLedger(l));
++});
++
++test('verify catches edited, reordered and duplicated entries', () => {
++  let l = must(emptyLedger(), 50, 'a');
++  l = must(l, 25, 'b');
++  l = must(l, -10, 'c');
++  assert.ok(verifyLedger(l));
++  const e = l.entries;
++  assert.ok(!verifyLedger({ ...l, entries: [{ ...e[0]!, balance: 500 }, e[1]!, e[2]!] }), 'edited balance');
++  assert.ok(!verifyLedger({ ...l, entries: [e[1]!, e[0]!, e[2]!] }), 'reordered');
++  assert.ok(!verifyLedger({ ...l, entries: [e[0]!, { ...e[1]!, key: 'a' }, e[2]!] }), 'duplicate key');
++  assert.ok(!verifyLedger({ ...l, opening: -1 }), 'negative opening');
++  assert.ok(!verifyLedger({ ...l, nextSeq: 2 }), 'sequence mismatch');
++});
+diff --git a/packages/game-core/test/life.test.ts b/packages/game-core/test/life.test.ts
+new file mode 100644
+index 0000000..99cd00a
+--- /dev/null
++++ b/packages/game-core/test/life.test.ts
+@@ -0,0 +1,275 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import {
++  MAX_ADVANCE_SEC, advance, buyItem, cancelActivity, describeEvent, newLife, startActivity, summarize, useItem,
++  type ActionResult, type LifeState,
++} from '../src/life.ts';
++import { balanceOf, verifyLedger } from '../src/ledger.ts';
++import { countOf, slotsUsed } from '../src/inventory.ts';
++import { NEEDS } from '../../shared/src/life-config.ts';
++import { config, loadConfig, run } from './helpers.ts';
++
++const ok = (r: ActionResult): { state: LifeState; events: ReturnType<typeof advance>['events'] } => {
++  assert.ok(r.ok, r.ok ? '' : `${r.code}: ${r.message}`);
++  return r;
++};
++const coins = (s: LifeState) => balanceOf(s.ledger);
++const near = (a: number, b: number, eps = 1e-6) => assert.ok(Math.abs(a - b) < eps, `${a} != ${b}`);
++const withNeeds = (s: LifeState, over: Partial<LifeState['needs']>): LifeState => ({ ...s, needs: { ...s.needs, ...over } });
++
++test('a new character starts from config, and the starting coins are a ledger entry', () => {
++  const s = newLife(config);
++  assert.deepEqual(s.needs, config.needs.start);
++  assert.equal(coins(s), config.startingCoins);
++  assert.equal(s.ledger.entries.length, 1);
++  assert.equal(s.ledger.entries[0]!.key, 'start');
++  assert.deepEqual(summarize(s, config), { level: 1, into: 0, needed: 100, xp: 0, debt: 0, coins: config.startingCoins });
++});
++
++test('needs fall at the configured rates', () => {
++  const s = run(newLife(config), 60);
++  near(s.needs.hunger, 80 - 1.0);
++  near(s.needs.energy, 90 - 0.7);
++  near(s.needs.hygiene, 80 - 0.6);
++  near(s.needs.happiness, 70 - 0.5);
++  near(s.needs.health, 100);
++  assert.equal(s.t, 60);
++});
++
++test('result does not depend on frame rate', () => {
++  const a = run(newLife(config), 90);
++  let b = newLife(config);
++  for (let i = 0; i < 90 * 8; i++) b = advance(b, 0.125, config).state;
++  let c = newLife(config);
++  for (let i = 0; i < 9; i++) c = advance(c, 10, config).state;
++  for (const n of NEEDS) {
++    near(a.needs[n], b.needs[n]);
++    near(a.needs[n], c.needs[n]);
++  }
++  assert.deepEqual([a.t, b.t, c.t], [90, 90, 90]);
++});
++
++test('one call never simulates more than the cap, and bad durations do nothing', () => {
++  const s = newLife(config);
++  assert.equal(advance(s, 100_000, config).state.t, MAX_ADVANCE_SEC);
++  for (const bad of [0, -5, NaN, Infinity]) assert.equal(advance(s, bad, config).state, s);
++});
++
++test('a need crossing the critical line warns once', () => {
++  let s = withNeeds(newLife(config), { hunger: 10.5 });
++  const warnings: string[] = [];
++  for (let i = 0; i < 120; i++) {
++    const r = advance(s, 1, config);
++    s = r.state;
++    for (const e of r.events) if (e.kind === 'warn') warnings.push(e.text);
++  }
++  assert.deepEqual(warnings.filter((w) => /Hunger/.test(w)), ['Hunger is critically low.']);
++});
++
++test('health drops while hunger, energy or hygiene is empty and recovers when needs are good', () => {
++  let s = withNeeds(newLife(config), { hunger: 0, health: 50 });
++  s = run(s, 60);
++  near(s.needs.health, 50 - config.needs.health.lossPerMinute);
++  let g = withNeeds(newLife(config), { health: 50 });
++  g = run(g, 60);
++  near(g.needs.health, 50 + config.needs.health.recoverPerMinute);
++  let low = withNeeds(newLife(config), { health: 50, happiness: 20 });
++  low = run(low, 60);
++  near(low.needs.health, 50, 1e-6); // neither hurt nor healed
++});
++
++test('keeping every need good earns XP once a minute, capped per hour', () => {
++  // Needs refilled each minute so they stay good: isolates the wellbeing rule.
++  let s = newLife(config);
++  for (let minute = 0; minute < 90; minute++) {
++    s = { ...s, needs: { ...config.needs.start, health: 100 } };
++    s = run(s, 60);
++  }
++  // 90 minutes of play: hour one is capped at 30 although 59 minutes passed; hour two has 31 minutes and caps at 30 too.
++  assert.equal(s.xp.xp, 2 * config.xp.wellbeing.hourlyCap);
++  assert.ok(s.xp.log.every((e) => e.reason === 'All needs well looked after'));
++});
++
++test('neglect drains XP into debt, which is capped and recoverable', () => {
++  let s = withNeeds(newLife(config), { hunger: 0, energy: 0, hygiene: 0, happiness: 0 });
++  for (let hour = 0; hour < 6; hour++) {
++    s = withNeeds(s, { hunger: 0, energy: 0, hygiene: 0, happiness: 0, health: 100 });
++    s = run(s, 3600);
++  }
++  assert.equal(s.xp.xp, 0);
++  assert.equal(s.xp.debt, config.xp.maxDebt);
++  assert.equal(summarize(s, config).level, 1);
++  assert.ok(s.xp.log.some((e) => /Neglected/.test(e.reason)));
++  // Recovery: a good minute pays debt down.
++  const healed = run({ ...s, needs: { ...config.needs.start } }, 120);
++  assert.ok(healed.xp.debt < s.xp.debt);
++});
++
++test('an activity completes after its duration and applies needs, pay and XP together', () => {
++  const def = config.activities.find((a) => a.id === 'sort-crates')!;
++  let s = newLife(config);
++  s = ok(startActivity(s, config, 'sort-crates')).state;
++  assert.deepEqual(s.doing, { activity: 'sort-crates', endsAt: def.durationSec });
++  s = run(s, def.durationSec - 1);
++  assert.equal(coins(s), config.startingCoins, 'nothing paid early');
++  const before = s.needs;
++  const r = advance(s, 1, config);
++  s = r.state;
++  assert.equal(s.doing, null);
++  assert.equal(coins(s), config.startingCoins + def.pay);
++  assert.equal(s.xp.xp, def.xp);
++  near(s.needs.energy, Math.max(0, before.energy - 0.7 / 60) + (def.needs.energy ?? 0), 0.05);
++  const text = r.events.map((e) => describeEvent(e, config.currency.name));
++  assert.ok(text.includes(`+${def.pay} coins · Worked sorting crates`), text.join('|'));
++  assert.ok(text.some((t) => t.startsWith('+6 XP')));
++  assert.ok(verifyLedger(s.ledger));
++});
++
++test('activities respect cooldown, minimum needs and one-at-a-time', () => {
++  let s = newLife(config);
++  s = ok(startActivity(s, config, 'wash-up')).state;
++  const busy = startActivity(s, config, 'rest');
++  assert.ok(!busy.ok && busy.code === 'busy');
++  s = run(s, 8);
++  const again = startActivity(s, config, 'wash-up');
++  assert.ok(!again.ok && again.code === 'cooldown' && /wait \d+ s/.test(again.message));
++  s = run(s, 30);
++  assert.ok(startActivity(s, config, 'wash-up').ok);
++
++  const tired = startActivity(withNeeds(newLife(config), { energy: 5 }), config, 'sort-crates');
++  assert.ok(!tired.ok && tired.code === 'needs_low' && /Energy/.test(tired.message));
++  const unknown = startActivity(newLife(config), config, 'rob-bank');
++  assert.ok(!unknown.ok && unknown.code === 'unknown');
++});
++
++test('cancelling applies nothing and starts no cooldown', () => {
++  let s = newLife(config);
++  s = ok(startActivity(s, config, 'sort-crates')).state;
++  s = run(s, 5);
++  const needsBefore = s.needs;
++  s = ok(cancelActivity(s)).state;
++  assert.equal(s.doing, null);
++  assert.equal(coins(s), config.startingCoins);
++  assert.equal(s.xp.xp, 0);
++  assert.deepEqual(s.cooldowns, {});
++  assert.deepEqual(s.needs, needsBefore);
++  assert.ok(startActivity(s, config, 'sort-crates').ok);
++  assert.ok(!cancelActivity(newLife(config)).ok);
++});
++
++test('each completed run gets its own ledger key, so pay is never merged or doubled', () => {
++  let s = newLife(config);
++  for (let i = 0; i < 3; i++) {
++    s = { ...s, needs: { ...config.needs.start } };
++    s = ok(startActivity(s, config, 'sort-crates')).state;
++    s = run(s, 20 + 45);
++  }
++  const keys = s.ledger.entries.map((e) => e.key);
++  assert.deepEqual(keys, ['start', 'act:sort-crates:1', 'act:sort-crates:2', 'act:sort-crates:3']);
++  assert.equal(coins(s), config.startingCoins + 3 * 40);
++});
++
++test('buying charges the configured price and adds items together', () => {
++  const s0 = newLife(config);
++  const r = ok(buyItem(s0, config, 'corner-shop', 'bread', 2));
++  assert.equal(coins(r.state), config.startingCoins - 30);
++  assert.equal(countOf(r.state.inventory, 'bread'), 2);
++  assert.equal(r.state.ledger.entries.at(-1)!.reason, 'Bought 2 Bread');
++  assert.deepEqual(r.events.map((e) => describeEvent(e)), ['-30 coins · Bought 2 Bread', 'Got 2 Bread']);
++});
++
++test('a purchase that fails changes nothing', () => {
++  const s0 = newLife(config); // 60 coins
++  const poor = buyItem(s0, config, 'corner-shop', 'bread', 5); // 75
++  assert.ok(!poor.ok && poor.code === 'insufficient');
++  assert.ok(!buyItem(s0, config, 'corner-shop', 'gold', 1).ok);
++  assert.ok(!buyItem(s0, config, 'nowhere', 'bread', 1).ok);
++  for (const qty of [0, -1, 1.5, NaN, 100]) {
++    const r = buyItem(s0, config, 'corner-shop', 'bread', qty);
++    assert.ok(!r.ok && r.code === 'invalid', String(qty));
++  }
++  const full = loadConfig((raw) => (raw.inventory.slots = 1));
++  const rich: LifeState = { ...newLife(full), inventory: { bread: 10 } };
++  const cramped = buyItem(rich, full, 'corner-shop', 'water', 1);
++  assert.ok(!cramped.ok && cramped.code === 'no_room');
++  assert.equal(coins(rich), full.startingCoins);
++});
++
++test('replaying a purchase request id charges once', () => {
++  const first = ok(buyItem(newLife(config), config, 'corner-shop', 'water', 1, 'req-1'));
++  const replay = buyItem(first.state, config, 'corner-shop', 'water', 1, 'req-1');
++  assert.ok(!replay.ok && replay.code === 'duplicate');
++  assert.equal(coins(first.state), config.startingCoins - 5);
++  assert.equal(countOf(first.state.inventory, 'water'), 1);
++  const bad = buyItem(first.state, config, 'corner-shop', 'water', 1, '../x');
++  assert.ok(!bad.ok && bad.code === 'invalid');
++});
++
++test('using an item applies its effect, consumes one, and is refused when pointless', () => {
++  let s = ok(buyItem(newLife(config), config, 'corner-shop', 'bread', 1)).state;
++  assert.ok(useItem(s, config, 'bread').ok, 'hunger 80 -> 100 is still useful');
++  s = withNeeds(s, { hunger: 100 });
++  const wasted = useItem(s, config, 'bread');
++  assert.ok(!wasted.ok && wasted.code === 'no_effect');
++  assert.equal(countOf(s.inventory, 'bread'), 1, 'not consumed');
++  s = withNeeds(s, { hunger: 40 });
++  const eaten = ok(useItem(s, config, 'bread'));
++  near(eaten.state.needs.hunger, 70);
++  assert.equal(countOf(eaten.state.inventory, 'bread'), 0);
++  assert.equal(eaten.state.xp.xp, 1);
++  const none = useItem(eaten.state, config, 'bread');
++  assert.ok(!none.ok && none.code === 'missing');
++  assert.ok(!useItem(s, config, 'gold').ok);
++});
++
++test('repeating a rewarded item or job cannot farm XP', () => {
++  const food = loadConfig((raw) => (raw.inventory.slots = 50));
++  let s: LifeState = { ...newLife(food), inventory: { bread: 100 } };
++  // 100 loaves eaten in a row, hunger reset each time so every use counts.
++  let xp = 0;
++  for (let i = 0; i < 40; i++) {
++    s = { ...s, needs: { ...s.needs, hunger: 10 }, inventory: { bread: 5 } };
++    const r = ok(useItem(s, food, 'bread'));
++    s = r.state;
++    xp = s.xp.xp;
++  }
++  assert.ok(xp <= 3, `bread XP ${xp}`); // rewards of 1 round to 1, 1, 1, then 0 inside the window
++
++  // One hour of nothing but work, with needs refilled so work is always possible.
++  let w = newLife(config);
++  for (let i = 0; i < 3600 / 65; i++) {
++    w = { ...w, needs: { ...config.needs.start } };
++    w = ok(startActivity(w, config, 'sort-crates')).state;
++    w = run(w, 65);
++  }
++  const worked = w.ledger.entries.filter((e) => e.key.startsWith('act:')).length;
++  assert.ok(worked >= 50);
++  assert.ok(w.xp.xp <= 16 * 7, `work XP ${w.xp.xp} for ${worked} jobs`);
++  assert.ok(w.xp.xp < worked * 6 * 0.3, 'far below the unrestricted total');
++});
++
++test('random play never breaks an invariant', () => {
++  let seed = 12345;
++  const rand = (n: number) => {
++    seed = (seed * 1664525 + 1013904223) >>> 0;
++    return seed % n;
++  };
++  const shopItems = config.shops[0]!.stock.map((s) => s.item);
++  let s = newLife(config);
++  for (let i = 0; i < 4000; i++) {
++    const roll = rand(10);
++    if (roll < 4) s = advance(s, rand(40) / 4, config).state;
++    else if (roll === 4) s = (startActivity(s, config, config.activities[rand(config.activities.length)]!.id) as { state?: LifeState }).state ?? s;
++    else if (roll === 5) s = (buyItem(s, config, 'corner-shop', shopItems[rand(shopItems.length)]!, 1 + rand(3)) as { state?: LifeState }).state ?? s;
++    else if (roll === 6) s = (useItem(s, config, config.items[rand(config.items.length)]!.id) as { state?: LifeState }).state ?? s;
++    else if (roll === 7) s = (cancelActivity(s) as { state?: LifeState }).state ?? s;
++    else s = run(s, rand(120));
++
++    for (const n of NEEDS) assert.ok(s.needs[n] >= 0 && s.needs[n] <= 100, `${n} = ${s.needs[n]}`);
++    assert.ok(coins(s) >= 0 && Number.isSafeInteger(coins(s)));
++    assert.ok(s.xp.xp >= 0 && s.xp.debt >= 0 && s.xp.debt <= config.xp.maxDebt && !(s.xp.xp > 0 && s.xp.debt > 0));
++    assert.ok(summarize(s, config).level >= 1);
++    assert.ok(slotsUsed(s.inventory, config.items) <= config.inventory.slots);
++    assert.ok(verifyLedger(s.ledger));
++  }
++});
+diff --git a/packages/game-core/test/save.test.ts b/packages/game-core/test/save.test.ts
+new file mode 100644
+index 0000000..a545028
+--- /dev/null
++++ b/packages/game-core/test/save.test.ts
+@@ -0,0 +1,121 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { SAVE_VERSION, parseLifeSave, serializeLife } from '../src/save.ts';
++import { buyItem, newLife, startActivity, useItem, type ActionResult, type LifeState } from '../src/life.ts';
++import { config, loadConfig, run } from './helpers.ts';
++
++const take = (r: ActionResult): LifeState => {
++  assert.ok(r.ok);
++  return r.state;
++};
++
++/** A character with some history in every part of the state. */
++function played(): LifeState {
++  let s = newLife(config);
++  s = take(buyItem(s, config, 'corner-shop', 'bread', 2));
++  s = take(buyItem(s, config, 'corner-shop', 'soap', 1));
++  s = run(s, 30);
++  s = take(useItem(s, config, 'bread'));
++  s = take(startActivity(s, config, 'sort-crates'));
++  s = run(s, 25);
++  s = take(startActivity(s, config, 'rest')); // in progress when saved
++  return run(s, 3);
++}
++/** What a browser does to a save: stringify, store, read back, parse. */
++const through = (value: unknown): any => JSON.parse(JSON.stringify(value));
++const saved = (s: LifeState = played()) => through(serializeLife(s));
++
++test('a save survives a JSON round trip exactly, minus the unfinished activity', () => {
++  const s = played();
++  assert.ok(s.doing, 'test setup: an activity is running');
++  const back = parseLifeSave(saved(s), config)!;
++  assert.deepEqual(back, { ...s, doing: null, acc: 0 });
++  assert.equal(back.t, s.t);
++});
++
++test('a fresh game round-trips too', () => {
++  const s = newLife(config);
++  assert.deepEqual(parseLifeSave(saved(s), config), s);
++});
++
++test('rejects things that are not saves', () => {
++  for (const junk of [null, undefined, 5, 'x', [], {}, { v: 2 }, { ...saved(), v: SAVE_VERSION + 1 }]) {
++    assert.equal(parseLifeSave(junk, config), null);
++  }
++});
++
++test('rejects damaged or tampered data', () => {
++  const damage: [string, (d: any) => void][] = [
++    ['negative time', (d) => (d.t = -1)],
++    ['fractional time', (d) => (d.t = 1.5)],
++    ['need above 100', (d) => (d.needs.hunger = 101)],
++    ['need NaN as null', (d) => (d.needs.hunger = null)],
++    ['missing need', (d) => delete d.needs.energy],
++    ['negative xp', (d) => (d.xp.xp = -5)],
++    ['xp and debt together', (d) => ((d.xp.xp = 5), (d.xp.debt = 5))],
++    ['debt above cap', (d) => ((d.xp.xp = 0), (d.xp.debt = config.xp.maxDebt + 1))],
++    ['edited ledger balance', (d) => (d.ledger.entries[0].balance += 1000)],
++    ['edited ledger amount', (d) => (d.ledger.entries[1].amount = -1)],
++    ['ledger entry from the future', (d) => (d.ledger.entries.at(-1).t = d.t + 100)],
++    ['duplicate ledger key', (d) => (d.ledger.entries[2].key = d.ledger.entries[1].key)],
++    ['ledger too long', (d) => (d.ledger.entries = Array(config.ledger.maxEntries + 1).fill(d.ledger.entries[0]))],
++    ['bad inventory quantity', (d) => (d.inventory.bread = -2)],
++    ['fractional inventory quantity', (d) => (d.inventory.bread = 1.5)],
++    ['inventory over capacity', (d) => ((d.inventory.bread = 90), (d.inventory.snack = 90))],
++    ['bad cooldown', (d) => (d.cooldowns['sort-crates'] = 'soon')],
++    ['bad counter key', (d) => (d.counters['x y'] = 1)],
++    ['bad counter value', (d) => (d.counters.buy = -1)],
++    ['bad history key', (d) => (d.xp.history['Bad Key'] = [1])],
++    ['history time in the future', (d) => (d.xp.history['act:rest'] = [d.t + 50])],
++    ['xp log out of sequence', (d) => (d.xp.log[0].seq += 5)],
++    ['xp log reason too long', (d) => (d.xp.log[0].reason = 'x'.repeat(500))],
++  ];
++  for (const [name, change] of damage) {
++    const d = saved();
++    change(d);
++    assert.equal(parseLifeSave(d, config), null, name);
++  }
++});
++
++test('a __proto__ key in a save cannot reach prototypes', () => {
++  const text = JSON.stringify(saved()).replace('"counters":{', '"counters":{"__proto__":{"polluted":1},');
++  assert.equal(parseLifeSave(JSON.parse(text), config), null);
++  const inv = JSON.stringify(saved()).replace('"inventory":{', '"inventory":{"__proto__":{"polluted":1},');
++  const back = parseLifeSave(JSON.parse(inv), config)!;
++  assert.equal(Object.getPrototypeOf(back.inventory), Object.prototype);
++  assert.equal(({} as any).polluted, undefined);
++  assert.equal((back.inventory as any).polluted, undefined);
++});
++
++test('content that no longer exists is dropped, not fatal', () => {
++  const d = saved();
++  d.inventory.old_item = 3;
++  d.inventory.gold = 3;
++  d.cooldowns['removed-job'] = 5;
++  const back = parseLifeSave(d, config)!;
++  assert.deepEqual(Object.keys(back.inventory).sort(), ['bread', 'soap']);
++  assert.ok(!('removed-job' in back.cooldowns));
++  // Items removed from config are dropped when the config changes between versions.
++  const smaller = loadConfig((raw) => {
++    raw.items = raw.items.filter((i: any) => i.id !== 'soap');
++    raw.shops[0].stock = raw.shops[0].stock.filter((s: any) => s.item !== 'soap');
++  });
++  const migrated = parseLifeSave(saved(), smaller)!;
++  assert.deepEqual(Object.keys(migrated.inventory), ['bread']);
++});
++
++test('a tampered cooldown cannot lock an activity for longer than its real cooldown', () => {
++  const d = saved();
++  d.cooldowns['sort-crates'] = 1_000_000_000;
++  const back = parseLifeSave(d, config)!;
++  const def = config.activities.find((a) => a.id === 'sort-crates')!;
++  assert.ok(back.cooldowns['sort-crates']! <= back.t + def.cooldownSec);
++});
++
++test('unknown extra fields are ignored and not carried over', () => {
++  const d = saved();
++  d.cheat = { coins: 999999 };
++  d.ledger.bonus = 1;
++  const back = parseLifeSave(d, config)!;
++  assert.ok(!('cheat' in back));
++});
+diff --git a/packages/game-core/test/xp.test.ts b/packages/game-core/test/xp.test.ts
+new file mode 100644
+index 0000000..9ce978f
+--- /dev/null
++++ b/packages/game-core/test/xp.test.ts
+@@ -0,0 +1,94 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { awardAction, changeXp, levelOf, levelProgress, newXp, repeatMultiplier, wellbeingChange } from '../src/xp.ts';
++import { config } from './helpers.ts';
++
++const { levels } = config.xp;
++
++test('level is 1 at zero, rises at thresholds, and never goes below 1 or past the top', () => {
++  assert.equal(levelOf(0, levels), 1);
++  assert.equal(levelOf(99, levels), 1);
++  assert.equal(levelOf(100, levels), 2);
++  assert.equal(levelOf(249, levels), 2);
++  assert.equal(levelOf(250, levels), 3);
++  assert.equal(levelOf(-500, levels), 1);
++  assert.equal(levelOf(10_000_000, levels), levels.length);
++  assert.deepEqual(levelProgress(130, levels), { level: 2, into: 30, needed: 150 });
++  assert.equal(levelProgress(10_000_000, levels).needed, null);
++});
++
++test('losing XP past zero becomes debt, capped, and the level stays at 1', () => {
++  let s = changeXp(newXp(), 30, 'a', 1, config).state;
++  let r = changeXp(s, -50, 'b', 2, config);
++  assert.equal(r.state.xp, 0);
++  assert.equal(r.state.debt, 20);
++  assert.equal(r.applied, -50);
++  assert.equal(levelOf(r.state.xp, levels), 1);
++  s = r.state;
++  r = changeXp(s, -1000, 'c', 3, config);
++  assert.equal(r.state.debt, config.xp.maxDebt);
++  assert.equal(r.applied, -(config.xp.maxDebt - 20), 'log records the real net change');
++});
++
++test('gains pay debt off first, and xp and debt are never both above zero', () => {
++  let s = changeXp(newXp(), -40, 'neglect', 1, config).state;
++  assert.equal(s.debt, 40);
++  s = changeXp(s, 15, 'a', 2, config).state;
++  assert.deepEqual([s.xp, s.debt], [0, 25]);
++  s = changeXp(s, 30, 'b', 3, config).state;
++  assert.deepEqual([s.xp, s.debt], [5, 0]);
++});
++
++test('every change is logged with reason and totals; zero changes are not', () => {
++  let s = changeXp(newXp(), 10, 'first', 5, config).state;
++  s = changeXp(s, -4, 'second', 6, config).state;
++  assert.equal(changeXp(s, 0, 'nothing', 7, config).state, s);
++  assert.equal(changeXp(s, 1.5, 'fractional', 7, config).state, s);
++  assert.deepEqual(s.log.map((e) => [e.seq, e.t, e.delta, e.reason, e.xp]), [[1, 5, 10, 'first', 10], [2, 6, -4, 'second', 6]]);
++});
++
++test('the log keeps only the most recent entries', () => {
++  let s = newXp();
++  for (let i = 0; i < 80; i++) s = changeXp(s, 1, `r${i}`, i, config).state;
++  assert.equal(s.log.length, 50);
++  assert.equal(s.log[0]!.seq, 31);
++  assert.equal(s.xp, 80);
++});
++
++test('repeating an action inside the window pays less, down to the floor, then recovers', () => {
++  let s = newXp();
++  const paid: number[] = [];
++  for (let i = 0; i < 6; i++) {
++    const r = awardAction(s, 'act:work', 8, 'Worked', i * 10, config);
++    s = r.state;
++    paid.push(r.applied);
++  }
++  assert.deepEqual(paid, [8, 6, 4, 2, 0, 0]);
++  assert.equal(repeatMultiplier(s, 'act:work', 59, config), 0);
++  assert.equal(repeatMultiplier(s, 'act:work', 59 + 600, config), 1, 'window has passed');
++  assert.equal(repeatMultiplier(s, 'act:other', 59, config), 1, 'other actions are separate');
++  const later = awardAction(s, 'act:work', 8, 'Worked', 700, config);
++  assert.equal(later.applied, 8);
++});
++
++test('reduced rewards say so in the log', () => {
++  let s = awardAction(newXp(), 'act:x', 4, 'Did x', 0, config).state;
++  s = awardAction(s, 'act:x', 4, 'Did x', 1, config).state;
++  assert.equal(s.log[0]!.reason, 'Did x');
++  assert.match(s.log[1]!.reason, /repeated, reduced/);
++});
++
++test('the wellbeing rule is capped separately for gains and losses each hour', () => {
++  let s = newXp();
++  let gained = 0;
++  for (let i = 0; i < 100; i++) {
++    const r = wellbeingChange(s, 'gain', 'good', 100 + i, config);
++    s = r.state;
++    gained += r.applied;
++  }
++  assert.equal(gained, config.xp.wellbeing.hourlyCap);
++  const loss = wellbeingChange(s, 'loss', 'bad', 200, config);
++  assert.equal(loss.applied, -1, 'losses have their own allowance');
++  const nextHour = wellbeingChange(s, 'gain', 'good', 3600 + 5, config);
++  assert.equal(nextHour.applied, 1, 'allowance resets in a new hour');
++});
+diff --git a/packages/shared/src/life-config.ts b/packages/shared/src/life-config.ts
+new file mode 100644
+index 0000000..890e291
+--- /dev/null
++++ b/packages/shared/src/life-config.ts
+@@ -0,0 +1,248 @@
++/**
++ * Life-simulation configuration: needs, XP, items, shops, activities.
++ * Everything tunable lives in data (apps/web/content/life.dev.json) and is validated at load.
++ * Values in the dev file are PLACEHOLDERS, not final balance and not real-world prices.
++ */
++import type { World } from './world.ts';
++
++export const NEEDS = ['hygiene', 'hunger', 'happiness', 'energy', 'health'] as const;
++export type Need = (typeof NEEDS)[number];
++/** Needs that fall on their own over time. Health only changes through the rules in `needs.health`. */
++export const DECAYING_NEEDS = ['hygiene', 'hunger', 'happiness', 'energy'] as const;
++export type DecayingNeed = (typeof DECAYING_NEEDS)[number];
++
++export type NeedDelta = Partial<Record<Need, number>>;
++export type NeedLevels = Record<Need, number>;
++
++export interface ItemUse {
++  needs: NeedDelta;
++  xp: number;
++}
++export interface ItemDef {
++  id: string;
++  name: string;
++  stackMax: number;
++  /** Absent means the item cannot be used (yet). */
++  use?: ItemUse;
++}
++export interface ShopDef {
++  id: string;
++  name: string;
++  stock: { item: string; price: number }[];
++}
++export interface ActivityDef {
++  id: string;
++  label: string;
++  /** Past-tense text shown in the XP log and cash ledger, e.g. "Worked sorting crates". */
++  reason: string;
++  durationSec: number;
++  cooldownSec: number;
++  /** Applied when the activity completes. Negative values are costs (tiredness, hunger). */
++  needs: NeedDelta;
++  /** The activity cannot start while a listed need is below its value. */
++  minNeeds: NeedDelta;
++  pay: number;
++  xp: number;
++}
++
++export interface LifeConfig {
++  version: 1;
++  /** Human-readable status of the numbers, shown in docs and never hidden from players. */
++  status: string;
++  currency: { name: string };
++  startingCoins: number;
++  needs: {
++    start: NeedLevels;
++    decayPerMinute: Record<DecayingNeed, number>;
++    health: { lossPerMinute: number; recoverPerMinute: number; recoverAbove: number };
++  };
++  xp: {
++    /** levels[i] is the total XP needed for level i + 1. levels[0] must be 0. */
++    levels: number[];
++    /** XP debt never grows past this, so a neglected character can always climb back out. */
++    maxDebt: number;
++    /** Repeating the same action inside the window pays less each time. */
++    diminish: { windowSec: number; step: number; floor: number };
++    wellbeing: {
++      intervalSec: number;
++      goodAtOrAbove: number;
++      criticalAtOrBelow: number;
++      reward: number;
++      penalty: number;
++      /** Most XP the wellbeing rule may add, and separately remove, in one hour of play. */
++      hourlyCap: number;
++    };
++  };
++  inventory: { slots: number };
++  ledger: { maxEntries: number };
++  items: ItemDef[];
++  shops: ShopDef[];
++  activities: ActivityDef[];
++}
++
++type Obj = Record<string, unknown>;
++
++function fail(path: string, expected: string): never {
++  throw new Error(`Invalid life config: ${path} must be ${expected}`);
++}
++function obj(v: unknown, path: string): Obj {
++  if (typeof v !== 'object' || v === null || Array.isArray(v)) fail(path, 'an object');
++  return v as Obj;
++}
++function list(v: unknown, path: string): unknown[] {
++  if (!Array.isArray(v)) fail(path, 'an array');
++  return v;
++}
++function num(v: unknown, path: string, min: number, max: number): number {
++  if (typeof v !== 'number' || !Number.isFinite(v) || v < min || v > max) fail(path, `a number from ${min} to ${max}`);
++  return v;
++}
++function int(v: unknown, path: string, min: number, max: number): number {
++  if (typeof v !== 'number' || !Number.isInteger(v) || v < min || v > max) fail(path, `a whole number from ${min} to ${max}`);
++  return v;
++}
++function text(v: unknown, path: string, max = 80): string {
++  if (typeof v !== 'string' || v.length === 0 || v.length > max) fail(path, `a text of 1 to ${max} characters`);
++  return v;
++}
++/** Ids are restricted so they are safe as object keys and in ledger keys. */
++const ID = /^[a-z][a-z0-9-]{0,31}$/;
++function id(v: unknown, path: string): string {
++  if (typeof v !== 'string' || !ID.test(v)) fail(path, 'a lowercase id like "corner-shop"');
++  return v;
++}
++function needDelta(v: unknown, path: string, min: number, max: number): NeedDelta {
++  const o = obj(v, path);
++  const out: NeedDelta = {};
++  for (const key of Object.keys(o)) {
++    if (!(NEEDS as readonly string[]).includes(key)) fail(`${path}.${key}`, `one of ${NEEDS.join(', ')}`);
++    out[key as Need] = num(o[key], `${path}.${key}`, min, max);
++  }
++  return out;
++}
++function needLevels(v: unknown, path: string): NeedLevels {
++  const o = obj(v, path);
++  const out = {} as NeedLevels;
++  for (const n of NEEDS) out[n] = num(o[n], `${path}.${n}`, 0, 100);
++  return out;
++}
++function unique(ids: string[], path: string): void {
++  if (new Set(ids).size !== ids.length) fail(path, 'free of duplicate ids');
++}
++
++export function parseLifeConfig(input: unknown, world: World): LifeConfig {
++  const c = obj(input, 'root');
++  if (c.version !== 1) fail('version', '1');
++
++  const needs = obj(c.needs, 'needs');
++  const decay = obj(needs.decayPerMinute, 'needs.decayPerMinute');
++  const health = obj(needs.health, 'needs.health');
++  const decayPerMinute = {} as Record<DecayingNeed, number>;
++  for (const n of DECAYING_NEEDS) decayPerMinute[n] = num(decay[n], `needs.decayPerMinute.${n}`, 0, 60);
++
++  const xp = obj(c.xp, 'xp');
++  const levels = list(xp.levels, 'xp.levels').map((v, i) => int(v, `xp.levels[${i}]`, 0, 1_000_000));
++  if (levels.length < 2 || levels[0] !== 0) fail('xp.levels', 'a list starting at 0 with at least 2 levels');
++  for (let i = 1; i < levels.length; i++) {
++    if (levels[i]! <= levels[i - 1]!) fail(`xp.levels[${i}]`, 'greater than the level before it');
++  }
++  const diminish = obj(xp.diminish, 'xp.diminish');
++  const wellbeing = obj(xp.wellbeing, 'xp.wellbeing');
++  const good = num(wellbeing.goodAtOrAbove, 'xp.wellbeing.goodAtOrAbove', 1, 100);
++  const critical = num(wellbeing.criticalAtOrBelow, 'xp.wellbeing.criticalAtOrBelow', 0, 99);
++  if (critical >= good) fail('xp.wellbeing.criticalAtOrBelow', 'lower than goodAtOrAbove');
++
++  const items = list(c.items, 'items').map((raw, i): ItemDef => {
++    const p = `items[${i}]`;
++    const o = obj(raw, p);
++    const item: ItemDef = { id: id(o.id, `${p}.id`), name: text(o.name, `${p}.name`), stackMax: int(o.stackMax, `${p}.stackMax`, 1, 99) };
++    if (o.use !== undefined) {
++      const use = obj(o.use, `${p}.use`);
++      item.use = { needs: needDelta(use.needs, `${p}.use.needs`, -100, 100), xp: int(use.xp, `${p}.use.xp`, 0, 1000) };
++    }
++    return item;
++  });
++  unique(items.map((i) => i.id), 'items');
++  const itemIds = new Set(items.map((i) => i.id));
++
++  const shops = list(c.shops, 'shops').map((raw, i): ShopDef => {
++    const p = `shops[${i}]`;
++    const o = obj(raw, p);
++    const stock = list(o.stock, `${p}.stock`).map((s, j) => {
++      const q = `${p}.stock[${j}]`;
++      const so = obj(s, q);
++      const item = id(so.item, `${q}.item`);
++      if (!itemIds.has(item)) fail(`${q}.item`, 'an item defined in items');
++      return { item, price: int(so.price, `${q}.price`, 1, 1_000_000) };
++    });
++    unique(stock.map((s) => s.item), `${p}.stock`);
++    return { id: id(o.id, `${p}.id`), name: text(o.name, `${p}.name`), stock };
++  });
++  unique(shops.map((s) => s.id), 'shops');
++
++  const activities = list(c.activities, 'activities').map((raw, i): ActivityDef => {
++    const p = `activities[${i}]`;
++    const o = obj(raw, p);
++    return {
++      id: id(o.id, `${p}.id`),
++      label: text(o.label, `${p}.label`),
++      reason: text(o.reason, `${p}.reason`),
++      durationSec: int(o.durationSec, `${p}.durationSec`, 1, 600),
++      cooldownSec: int(o.cooldownSec, `${p}.cooldownSec`, 0, 86_400),
++      needs: needDelta(o.needs, `${p}.needs`, -100, 100),
++      minNeeds: needDelta(o.minNeeds, `${p}.minNeeds`, 0, 100),
++      pay: int(o.pay, `${p}.pay`, 0, 1_000_000),
++      xp: int(o.xp, `${p}.xp`, 0, 1000),
++    };
++  });
++  unique(activities.map((a) => a.id), 'activities');
++
++  const config: LifeConfig = {
++    version: 1,
++    status: text(c.status, 'status', 200),
++    currency: { name: text(obj(c.currency, 'currency').name, 'currency.name') },
++    startingCoins: int(c.startingCoins, 'startingCoins', 0, 1_000_000),
++    needs: {
++      start: needLevels(needs.start, 'needs.start'),
++      decayPerMinute,
++      health: {
++        lossPerMinute: num(health.lossPerMinute, 'needs.health.lossPerMinute', 0, 60),
++        recoverPerMinute: num(health.recoverPerMinute, 'needs.health.recoverPerMinute', 0, 60),
++        recoverAbove: num(health.recoverAbove, 'needs.health.recoverAbove', 0, 100),
++      },
++    },
++    xp: {
++      levels,
++      maxDebt: int(xp.maxDebt, 'xp.maxDebt', 0, 100_000),
++      diminish: {
++        windowSec: int(diminish.windowSec, 'xp.diminish.windowSec', 1, 86_400),
++        step: num(diminish.step, 'xp.diminish.step', 0, 1),
++        floor: num(diminish.floor, 'xp.diminish.floor', 0, 1),
++      },
++      wellbeing: {
++        intervalSec: int(wellbeing.intervalSec, 'xp.wellbeing.intervalSec', 1, 3600),
++        goodAtOrAbove: good,
++        criticalAtOrBelow: critical,
++        reward: int(wellbeing.reward, 'xp.wellbeing.reward', 0, 1000),
++        penalty: int(wellbeing.penalty, 'xp.wellbeing.penalty', 0, 1000),
++        hourlyCap: int(wellbeing.hourlyCap, 'xp.wellbeing.hourlyCap', 0, 100_000),
++      },
++    },
++    inventory: { slots: int(obj(c.inventory, 'inventory').slots, 'inventory.slots', 1, 200) },
++    ledger: { maxEntries: int(obj(c.ledger, 'ledger').maxEntries, 'ledger.maxEntries', 10, 10_000) },
++    items,
++    shops,
++    activities,
++  };
++
++  // The world refers to shops and activities by id: every reference must resolve.
++  const shopIds = new Set(shops.map((s) => s.id));
++  const activityIds = new Set(activities.map((a) => a.id));
++  for (const it of world.interactables) {
++    const action = it.action;
++    if (!action) continue;
++    const known = action.type === 'shop' ? shopIds : activityIds;
++    if (!known.has(action.id)) fail(`interactable "${it.id}"`, `linked to an existing ${action.type}, not "${action.id}"`);
++  }
++  return config;
++}
+diff --git a/packages/shared/src/world.ts b/packages/shared/src/world.ts
+index f6e6fb9..04ecb1c 100644
+--- a/packages/shared/src/world.ts
++++ b/packages/shared/src/world.ts
+@@ -15,6 +15,12 @@ export interface Block {
+   solid: boolean;
+ }
+ 
++/** What using an interactable does. Without one it just shows `message`. Ids refer to life config (life-config.ts). */
++export interface InteractAction {
++  type: 'activity' | 'shop';
++  id: string;
++}
++
+ export interface Interactable {
+   id: string;
+   x: number;
+@@ -22,6 +28,7 @@ export interface Interactable {
+   radius: number;
+   prompt: string;
+   message: string;
++  action?: InteractAction;
+ }
+ 
+ export interface World {
+@@ -98,7 +105,7 @@ export function parseWorld(input: unknown): World {
+   const interactables = list(w.interactables, 'interactables').map((raw, i): Interactable => {
+     const p = `interactables[${i}]`;
+     const t = obj(raw, p);
+-    return {
++    const item: Interactable = {
+       id: str(t.id, `${p}.id`),
+       x: num(t.x, `${p}.x`),
+       z: num(t.z, `${p}.z`),
+@@ -106,6 +113,12 @@ export function parseWorld(input: unknown): World {
+       prompt: str(t.prompt, `${p}.prompt`),
+       message: str(t.message, `${p}.message`),
+     };
++    if (t.action !== undefined) {
++      const a = obj(t.action, `${p}.action`);
++      if (a.type !== 'activity' && a.type !== 'shop') fail(`${p}.action.type`, 'activity or shop');
++      item.action = { type: a.type, id: str(a.id, `${p}.action.id`) };
++    }
++    return item;
+   });
+   uniqueIds(blocks, 'blocks');
+   uniqueIds(interactables, 'interactables');
+diff --git a/packages/shared/test/life-config.test.ts b/packages/shared/test/life-config.test.ts
+new file mode 100644
+index 0000000..85ce702
+--- /dev/null
++++ b/packages/shared/test/life-config.test.ts
+@@ -0,0 +1,62 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { parseLifeConfig } from '../src/life-config.ts';
++import { parseWorld } from '../src/world.ts';
++import worldData from '../../../apps/web/content/world.dev.json' with { type: 'json' };
++import lifeData from '../../../apps/web/content/life.dev.json' with { type: 'json' };
++
++const world = () => parseWorld(structuredClone(worldData));
++const raw = () => structuredClone(lifeData) as any;
++
++test('dev balance is valid and says it is placeholder', () => {
++  const c = parseLifeConfig(raw(), world());
++  assert.match(c.status, /PLACEHOLDER/);
++  assert.equal(c.xp.levels[0], 0);
++});
++
++test('every world action points at a real shop or activity', () => {
++  const w = world();
++  const actions = w.interactables.filter((i) => i.action);
++  assert.ok(actions.length >= 5);
++  const bad = structuredClone(worldData) as any;
++  bad.interactables[2].action = { type: 'shop', id: 'no-such-shop' };
++  assert.throws(() => parseLifeConfig(raw(), parseWorld(bad)), /no-such-shop/);
++  const badActivity = structuredClone(worldData) as any;
++  badActivity.interactables[1].action = { type: 'activity', id: 'no-such-job' };
++  assert.throws(() => parseLifeConfig(raw(), parseWorld(badActivity)), /no-such-job/);
++});
++
++test('world rejects a malformed action', () => {
++  const bad = structuredClone(worldData) as any;
++  bad.interactables[0].action = { type: 'teleport', id: 'x' };
++  assert.throws(() => parseWorld(bad), /action\.type/);
++  bad.interactables[0].action = { type: 'shop' };
++  assert.throws(() => parseWorld(bad), /action\.id/);
++});
++
++test('rejects broken balance data with a path in the message', () => {
++  const cases: [string, (c: any) => void, RegExp][] = [
++    ['levels must start at 0', (c) => (c.xp.levels[0] = 5), /levels/],
++    ['levels must rise', (c) => (c.xp.levels[3] = c.xp.levels[2]), /levels\[3\]/],
++    ['unknown need', (c) => (c.activities[0].needs.stamina = 5), /stamina/],
++    ['need out of range', (c) => (c.needs.start.hunger = 150), /needs\.start\.hunger/],
++    ['negative decay', (c) => (c.needs.decayPerMinute.hunger = -1), /decayPerMinute/],
++    ['critical not below good', (c) => (c.xp.wellbeing.criticalAtOrBelow = 60), /criticalAtOrBelow/],
++    ['fractional price', (c) => (c.shops[0].stock[0].price = 1.5), /price/],
++    ['free item', (c) => (c.shops[0].stock[0].price = 0), /price/],
++    ['shop sells unknown item', (c) => (c.shops[0].stock[0].item = 'gold'), /item/],
++    ['duplicate item ids', (c) => (c.items[1].id = c.items[0].id), /duplicate/],
++    ['duplicate activity ids', (c) => (c.activities[1].id = c.activities[0].id), /duplicate/],
++    ['unsafe id', (c) => (c.items[0].id = '__proto__'), /items\[0\]\.id/],
++    ['uppercase id', (c) => (c.activities[0].id = 'Rest'), /activities\[0\]\.id/],
++    ['zero duration', (c) => (c.activities[0].durationSec = 0), /durationSec/],
++    ['fractional pay', (c) => (c.activities[3].pay = 2.5), /pay/],
++    ['missing version', (c) => delete c.version, /version/],
++    ['no status label', (c) => (c.status = ''), /status/],
++  ];
++  for (const [name, change, pattern] of cases) {
++    const c = raw();
++    change(c);
++    assert.throws(() => parseLifeConfig(c, world()), pattern, name);
++  }
++});

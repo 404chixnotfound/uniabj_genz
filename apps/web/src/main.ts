@@ -1,4 +1,5 @@
 import { parseWorld, type Vec3 } from '../../../packages/shared/src/world.ts';
+import { parseLifeConfig } from '../../../packages/shared/src/life-config.ts';
 import { DEFAULT_ROOM, type InputCmd, type SnapPlayer } from '../../../packages/shared/src/protocol.ts';
 import { cameraPosition } from '../../../packages/game-core/src/camera.ts';
 import { sampleTrack, type TrackSample } from '../../../packages/game-core/src/interpolation.ts';
@@ -6,8 +7,10 @@ import { findInteractable } from '../../../packages/game-core/src/interaction.ts
 import { FIXED_DT, spawnPlayer, stepPlayer, type PlayerState } from '../../../packages/game-core/src/movement.ts';
 import { Predictor } from '../../../packages/game-core/src/prediction.ts';
 import content from '../content/world.dev.json';
+import lifeContent from '../content/life.dev.json';
 import { createAccount } from './account.ts';
 import { createInput } from './input.ts';
+import { createLifeSession } from './life-session.ts';
 import { createMenu } from './menu.ts';
 import { createNet, type Net, type NetStatus } from './net.ts';
 import { createRenderer, type DrawBox } from './renderer.ts';
@@ -40,9 +43,11 @@ function start() {
   const canvas = el('view') as HTMLCanvasElement;
   const renderer = createRenderer(canvas);
   const settings = loadSettings();
-  let isMenuOpen = () => false;
-  const input = createInput(canvas, settings, () => isMenuOpen());
-  isMenuOpen = createMenu(settings, () => input.reset()).isOpen;
+  let isPaused = () => false;
+  const input = createInput(canvas, settings, () => isPaused());
+  const menu = createMenu(settings, () => input.reset());
+  const life = createLifeSession(parseLifeConfig(lifeContent, world), () => input.reset());
+  isPaused = () => menu.isOpen() || life.isPaused();
   const telemetry = createTelemetry((text) => (el('perf').textContent = text));
   const staticBoxes: DrawBox[] = worldBoxes(world);
 
@@ -136,7 +141,8 @@ function start() {
     pitch = Math.min(1.25, Math.max(0.02, pitch + look.y * 0.004 * settings.sensitivity));
 
     // While connecting, reconnecting or closed the player stands still rather than drifting from the server.
-    const simulate = !isMenuOpen() && (mode === 'solo' || mode === 'online');
+    const paused = isPaused();
+    const simulate = !paused && (mode === 'solo' || mode === 'online');
     if (simulate) {
       // Cap catch-up so a background tab does not simulate a huge jump.
       accumulator += Math.min(ms / 1000, 0.25);
@@ -165,11 +171,19 @@ function start() {
     }
 
     const nearby = findInteractable(player.x, player.z, world.interactables);
+    const held = input.move();
+    const out = life.frame({
+      ms,
+      running: simulate,
+      moving: Math.hypot(held.forward, held.strafe) > 0.1,
+      nearby,
+      interact: input.takeInteract(),
+    });
     const prompt = el('prompt');
-    prompt.hidden = !nearby;
-    if (nearby) prompt.textContent = nearby.prompt;
-    if (input.takeInteract() && nearby) {
-      el('message').textContent = nearby.message;
+    prompt.hidden = out.prompt === null;
+    if (out.prompt !== null) prompt.textContent = out.prompt;
+    if (out.message !== null) {
+      el('message').textContent = out.message;
       messageTimer = 4000;
     }
     messageTimer -= ms;
