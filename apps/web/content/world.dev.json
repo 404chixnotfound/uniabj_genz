@@ -488,6 +488,36 @@
         0.24
       ],
       "solid": false
+    },
+    {
+      "id": "tap-a",
+      "x": 6,
+      "z": -14,
+      "width": 0.5,
+      "depth": 0.5,
+      "height": 1.1,
+      "base": 0,
+      "color": [
+        0.25,
+        0.55,
+        0.85
+      ],
+      "solid": true
+    },
+    {
+      "id": "bed-a",
+      "x": -21,
+      "z": -20.5,
+      "width": 1.6,
+      "depth": 2.6,
+      "height": 0.5,
+      "base": 0,
+      "color": [
+        0.75,
+        0.3,
+        0.3
+      ],
+      "solid": true
     }
   ],
   "interactables": [
@@ -497,23 +527,67 @@
       "z": 2,
       "radius": 2.2,
       "prompt": "Read notice board",
-      "message": "Development greybox. This layout is fictional, not a campus map."
+      "message": "Development greybox. Fictional layout, not a campus map. Coins, prices and balance are dev placeholders."
     },
     {
       "id": "bench",
       "x": 6,
       "z": 4,
       "radius": 2,
-      "prompt": "Look at bench",
-      "message": "Resting is not built yet. Needs system comes in Phase 2."
+      "prompt": "Rest on bench",
+      "message": "A bench.",
+      "action": {
+        "type": "activity",
+        "id": "rest"
+      }
     },
     {
       "id": "shop",
       "x": 14,
       "z": 8.5,
       "radius": 2.2,
-      "prompt": "Check shop",
-      "message": "Shop is closed. No economy in this prototype."
+      "prompt": "Open shop",
+      "message": "Corner shop (dev fixture).",
+      "action": {
+        "type": "shop",
+        "id": "corner-shop"
+      }
+    },
+    {
+      "id": "crates",
+      "x": 8,
+      "z": 16.5,
+      "radius": 2.2,
+      "prompt": "Sort crates (work)",
+      "message": "Crates to sort.",
+      "action": {
+        "type": "activity",
+        "id": "sort-crates"
+      }
+    },
+    {
+      "id": "tap",
+      "x": 6,
+      "z": -12.4,
+      "radius": 2,
+      "prompt": "Wash up",
+      "message": "A standpipe.",
+      "action": {
+        "type": "activity",
+        "id": "wash-up"
+      }
+    },
+    {
+      "id": "bed",
+      "x": -18.5,
+      "z": -19.5,
+      "radius": 2.6,
+      "prompt": "Sleep",
+      "message": "A bed.",
+      "action": {
+        "type": "activity",
+        "id": "sleep"
+      }
     }
   ]
 }

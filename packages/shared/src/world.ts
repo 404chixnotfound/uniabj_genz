@@ -15,6 +15,12 @@ export interface Block {
   solid: boolean;
 }
 
+/** What using an interactable does. Without one it just shows `message`. Ids refer to life config (life-config.ts). */
+export interface InteractAction {
+  type: 'activity' | 'shop';
+  id: string;
+}
+
 export interface Interactable {
   id: string;
   x: number;
@@ -22,6 +28,7 @@ export interface Interactable {
   radius: number;
   prompt: string;
   message: string;
+  action?: InteractAction;
 }
 
 export interface World {
@@ -98,7 +105,7 @@ export function parseWorld(input: unknown): World {
   const interactables = list(w.interactables, 'interactables').map((raw, i): Interactable => {
     const p = `interactables[${i}]`;
     const t = obj(raw, p);
-    return {
+    const item: Interactable = {
       id: str(t.id, `${p}.id`),
       x: num(t.x, `${p}.x`),
       z: num(t.z, `${p}.z`),
@@ -106,6 +113,12 @@ export function parseWorld(input: unknown): World {
       prompt: str(t.prompt, `${p}.prompt`),
       message: str(t.message, `${p}.message`),
     };
+    if (t.action !== undefined) {
+      const a = obj(t.action, `${p}.action`);
+      if (a.type !== 'activity' && a.type !== 'shop') fail(`${p}.action.type`, 'activity or shop');
+      item.action = { type: a.type, id: str(a.id, `${p}.action.id`) };
+    }
+    return item;
   });
   uniqueIds(blocks, 'blocks');
   uniqueIds(interactables, 'interactables');

@@ -1,0 +1,195 @@
+{
+  "version": 1,
+  "status": "DEV PLACEHOLDER BALANCE. Not final, not real-world prices, not tuned. Edit freely.",
+  "currency": {
+    "name": "Coins"
+  },
+  "startingCoins": 60,
+  "needs": {
+    "start": {
+      "hygiene": 80,
+      "hunger": 80,
+      "happiness": 70,
+      "energy": 90,
+      "health": 100
+    },
+    "decayPerMinute": {
+      "hygiene": 0.6,
+      "hunger": 1.0,
+      "happiness": 0.5,
+      "energy": 0.7
+    },
+    "health": {
+      "lossPerMinute": 1.5,
+      "recoverPerMinute": 0.8,
+      "recoverAbove": 50
+    }
+  },
+  "xp": {
+    "levels": [
+      0,
+      100,
+      250,
+      450,
+      700,
+      1000,
+      1400,
+      1900,
+      2500,
+      3200
+    ],
+    "maxDebt": 100,
+    "diminish": {
+      "windowSec": 600,
+      "step": 0.25,
+      "floor": 0
+    },
+    "wellbeing": {
+      "intervalSec": 60,
+      "goodAtOrAbove": 50,
+      "criticalAtOrBelow": 10,
+      "reward": 1,
+      "penalty": 1,
+      "hourlyCap": 30
+    }
+  },
+  "inventory": {
+    "slots": 8
+  },
+  "ledger": {
+    "maxEntries": 200
+  },
+  "items": [
+    {
+      "id": "bread",
+      "name": "Bread",
+      "stackMax": 10,
+      "use": {
+        "needs": {
+          "hunger": 30
+        },
+        "xp": 1
+      }
+    },
+    {
+      "id": "water",
+      "name": "Water",
+      "stackMax": 10,
+      "use": {
+        "needs": {
+          "hunger": 6,
+          "happiness": 3
+        },
+        "xp": 0
+      }
+    },
+    {
+      "id": "snack",
+      "name": "Snack",
+      "stackMax": 10,
+      "use": {
+        "needs": {
+          "hunger": 12,
+          "happiness": 8
+        },
+        "xp": 1
+      }
+    },
+    {
+      "id": "soap",
+      "name": "Soap",
+      "stackMax": 5,
+      "use": {
+        "needs": {
+          "hygiene": 35
+        },
+        "xp": 1
+      }
+    }
+  ],
+  "shops": [
+    {
+      "id": "corner-shop",
+      "name": "Corner shop (DEV fixture)",
+      "stock": [
+        {
+          "item": "bread",
+          "price": 15
+        },
+        {
+          "item": "water",
+          "price": 5
+        },
+        {
+          "item": "snack",
+          "price": 10
+        },
+        {
+          "item": "soap",
+          "price": 12
+        }
+      ]
+    }
+  ],
+  "activities": [
+    {
+      "id": "rest",
+      "label": "Rest on bench",
+      "reason": "Rested on the bench",
+      "durationSec": 10,
+      "cooldownSec": 20,
+      "needs": {
+        "energy": 10,
+        "happiness": 8
+      },
+      "minNeeds": {},
+      "pay": 0,
+      "xp": 1
+    },
+    {
+      "id": "sleep",
+      "label": "Sleep",
+      "reason": "Slept in bed",
+      "durationSec": 20,
+      "cooldownSec": 60,
+      "needs": {
+        "energy": 60,
+        "hunger": -6
+      },
+      "minNeeds": {},
+      "pay": 0,
+      "xp": 2
+    },
+    {
+      "id": "wash-up",
+      "label": "Wash up",
+      "reason": "Washed up",
+      "durationSec": 8,
+      "cooldownSec": 30,
+      "needs": {
+        "hygiene": 25
+      },
+      "minNeeds": {},
+      "pay": 0,
+      "xp": 1
+    },
+    {
+      "id": "sort-crates",
+      "label": "Sort crates",
+      "reason": "Worked sorting crates",
+      "durationSec": 20,
+      "cooldownSec": 45,
+      "needs": {
+        "energy": -12,
+        "hunger": -8,
+        "hygiene": -6
+      },
+      "minNeeds": {
+        "energy": 20,
+        "hunger": 15
+      },
+      "pay": 40,
+      "xp": 6
+    }
+  ]
+}

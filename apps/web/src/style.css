@@ -7,8 +7,9 @@ header { position: fixed; inset: 12px 16px auto 16px; display: flex; justify-con
 header > * { pointer-events: auto; background: var(--panel); padding: 8px 12px; border-radius: 8px; }
 button, select { font: inherit; color: var(--text); background: var(--panel); border: 1px solid #ffffff40; border-radius: 8px; padding: 8px 12px; }
 #help { position: fixed; left: 16px; bottom: 4px; margin: 8px 0; background: var(--panel); padding: 6px 10px; border-radius: 8px; pointer-events: none; }
-#prompt, #message, #error { position: fixed; left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100% - 32px); background: var(--panel); padding: 10px 14px; border-radius: 8px; }
-#prompt { top: 96px; border: 1px solid var(--accent); }
+header .actions { display: flex; gap: 8px; padding: 0; background: none; }
+#prompt, #message, #error, #doing { position: fixed; left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100% - 32px); background: var(--panel); padding: 10px 14px; border-radius: 8px; }
+#prompt, #doing { top: 96px; border: 1px solid var(--accent); }
 #message, #error { top: 150px; }
 #net, #players { position: fixed; left: 16px; background: var(--panel); border-radius: 8px; pointer-events: none; }
 #net { top: 84px; padding: 4px 10px; }
@@ -27,3 +28,47 @@ dialog { color: var(--text); background: #151a22; border: 1px solid #ffffff30; b
 dialog::backdrop { background: #0008; }
 dialog label { display: block; margin: 10px 0; }
 #bindings { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 12px; }
+
+#life { position: fixed; right: 16px; top: 72px; width: 212px; padding: 8px 10px; background: var(--panel); border-radius: 8px; pointer-events: none; font-size: 13px; }
+#life .level, #life .meter { display: grid; grid-template-columns: 64px 1fr 44px; align-items: center; gap: 6px; }
+#life .level { grid-template-columns: 38px 1fr auto; margin-bottom: 2px; }
+#life .wallet { display: flex; justify-content: space-between; margin: 2px 0 6px; }
+#life .debt { color: #ff9b8a; font-size: 12px; }
+#life .meters { display: grid; gap: 3px; }
+#life .n { text-align: right; font-variant-numeric: tabular-nums; }
+.bar { height: 8px; border-radius: 4px; background: #ffffff25; overflow: hidden; }
+.bar > i { display: block; height: 100%; width: 0; background: #6fcf6f; }
+#life .level .bar > i { background: var(--accent); }
+#life .meter.low .bar > i { background: #ff6b5a; }
+#life .meter.low { color: #ffb4a8; font-weight: 600; }
+#doing { display: grid; gap: 6px; min-width: 240px; text-align: center; }
+#doing .bar > i { background: var(--accent); }
+#feed { position: fixed; left: 16px; bottom: 52px; margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; pointer-events: none; max-width: min(360px, 60vw); }
+#feed li { background: var(--panel); padding: 4px 10px; border-radius: 8px; border-left: 4px solid #ffffff60; }
+#feed li.gain { border-left-color: #6fcf6f; }
+#feed li.loss { border-left-color: #ff9b8a; }
+#feed li.warn { border-left-color: #ffd21a; }
+#savestate { position: fixed; right: 16px; bottom: 4px; margin: 8px 0; max-width: 50vw; pointer-events: none; }
+#savestate:empty { display: none; }
+#savestate { background: var(--panel); padding: 4px 10px; border-radius: 8px; }
+dialog .rows { list-style: none; margin: 6px 0; padding: 0; display: grid; gap: 4px; }
+dialog .rows li { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+dialog small, dialog .note { opacity: 0.7; }
+dialog .note { font-size: 12px; }
+dialog h2, dialog h3 { margin: 8px 0 4px; }
+dialog h3 { font-size: 14px; }
+dialog .gain { color: #8fe08f; }
+dialog .loss { color: #ff9b8a; }
+dialog button:disabled { opacity: 0.45; }
+#bag, #shop { max-height: 86vh; overflow: auto; }
+@media (max-width: 520px) {
+  #life { width: 184px; top: 64px; right: 8px; padding: 6px 8px; font-size: 12px; }
+  #life .level { grid-template-columns: 32px 1fr auto; }
+  #life .meter { grid-template-columns: 68px 1fr 30px; }
+}
+@media (pointer: coarse) {
+  #prompt, #doing { top: auto; bottom: 168px; }
+  #message { top: auto; bottom: 220px; }
+  #feed { bottom: 176px; left: 8px; max-width: 46vw; }
+  #savestate { bottom: 190px; }
+}

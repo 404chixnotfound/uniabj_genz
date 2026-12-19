@@ -3,16 +3,20 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>GEN Z Greybox</title>
+<title>GEN Z</title>
 <style>/*STYLE*/</style>
 </head>
 <body>
 <canvas id="view" aria-label="3D game view. Drag to look around."></canvas>
 <header>
   <div><strong>GEN Z</strong> <span id="world-name"></span><br><span id="perf">measuring…</span></div>
-  <button id="open-menu" type="button">Settings</button>
+  <div class="actions"><button id="open-bag" type="button">Bag</button><button id="open-menu" type="button">Settings</button></div>
 </header>
-<p id="help">Move: WASD · Run: Shift · Jump: Space · Use: E · Drag: look (default keys)</p>
+<aside id="life" aria-label="Character status"></aside>
+<div id="doing" role="status" hidden></div>
+<ul id="feed" aria-label="Recent changes" aria-live="polite"></ul>
+<div id="savestate" role="status"></div>
+<p id="help">Move: WASD · Run: Shift · Jump: Space · Use: E · Drag: look · Bag button: items and history (default keys)</p>
 <div id="net" role="status"></div>
 <ul id="players" aria-label="Players online"></ul>
 <div id="prompt" role="status" hidden></div>
@@ -26,6 +30,8 @@
     <button id="touch-jump" type="button">Jump</button>
   </div>
 </div>
+<dialog id="bag"></dialog>
+<dialog id="shop"></dialog>
 <dialog id="menu">
   <form method="dialog">
     <h2>Settings</h2>
@@ -36,6 +42,7 @@
     <p>Keys (tap one to change)</p>
     <div id="bindings"></div>
     <button id="reset" type="button">Reset defaults</button>
+    <button id="new-game" type="button">New game (erase save)</button>
     <button>Close</button>
   </form>
 </dialog>
